@@ -1,0 +1,7 @@
+.build/
+docs/screens/
+*.vault
+*.csv
+*.xlsx
+*.pem
+*.key
