@@ -176,7 +176,7 @@ struct BankSheet: View {
 
     @ViewBuilder private var key: some View {
         if let keyFile {
-            para("The key is stored in your Keychain.")
+            para("The key is kept in Money Tree's encrypted data.")
             if deleted {
                 para("\(keyFile.lastPathComponent) was deleted.")
             } else {
@@ -185,7 +185,7 @@ struct BankSheet: View {
             }
             if let fileNote { para(fileNote).foregroundStyle(Theme.clay) }
         } else {
-            para("Paste the application id from the control panel, then choose the .pem file your browser saved. The key is tried with Enable Banking, then goes into the Keychain.")
+            para("Paste the application id from the control panel, then choose the .pem file your browser saved. The key is tried with Enable Banking, then kept in Money Tree's encrypted data.")
             if store.bankStatus?.hasKey == true { para("A key is already stored. Choose another only to replace it.").quiet() }
             TextField("Application id", text: $applicationID, prompt: Text("Application id")).textFieldStyle(.roundedBorder).labelsHidden()
             Button("Choose the .pem file") { fileNote = nil; picking = true }
@@ -294,6 +294,7 @@ struct BankSheet: View {
                 let booked = item.rows.filter { !$0.pending }.count
                 Text("\(booked) booked, \(item.rows.count - booked) pending, \(item.skipped) skipped")
                 if let span = span(item.rows) { Text(span).quiet() }
+                if let note = item.leftOutNote { para(note).foregroundStyle(Theme.clay) }
                 Picker("Goes into", selection: choice(item.account.key)) {
                     Text("Don't import").tag(BankChoice.skip)
                     if item.bookedCents != nil { Text("New account").tag(BankChoice.new) }

@@ -13,7 +13,7 @@ swift build
 BIN="$(swift build --show-bin-path)"
 APP=.build/check/MoneyTree.app
 
-# Only the bank helper's checks, and the check that the app cannot reach the network, need the
+# Only the helpers' checks, and the check that the app cannot reach the network, need the
 # signed and sandboxed bundle.
 bundled() {
   rm -rf "$APP"
@@ -25,6 +25,7 @@ bundled() {
 case "$1" in
   all) bundled ;;
   Bank) bundled Bank ;;
+  Investments) bundled Investments ;;
   *) "$BIN/MoneyTree" --selftest "$1" ;;
 esac
 if [[ "$1" != all ]]; then

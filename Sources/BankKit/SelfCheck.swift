@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 // The helper's own checks: invented data, a throwaway key, a fake transport and no network.
-// The Keychain item used here is the self-test one, never the real one.
+// The one Keychain name used here is made up for the run, never the real one.
 
 private let iban = "PT50999900001111222233344"
 private let accountNumber = "999900001111222233344"
@@ -13,6 +13,8 @@ private final class FakeBank: BankTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var seen: [URLRequest] = []
     var handler: (URLRequest) -> Answer = { _ in (500, [String: Any]()) }
+    /// Keeps every request waiting until it is cancelled.
+    var holds = false
 
     var requests: [URLRequest] { lock.withLock { seen } }
     func forget() { lock.withLock { seen = [] } }
@@ -20,6 +22,7 @@ private final class FakeBank: BankTransport, @unchecked Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         lock.withLock { seen.append(request) }
         await Task.yield()
+        if holds { try await Task.sleep(nanoseconds: 10_000_000_000) }
         let answer = handler(request)
         let data = try JSONSerialization.data(withJSONObject: answer.json)
         return (data, HTTPURLResponse(url: request.url!, statusCode: answer.status, httpVersion: nil, headerFields: nil)!)
@@ -29,14 +32,24 @@ private final class FakeBank: BankTransport, @unchecked Sendable {
 private final class Clock: @unchecked Sendable {
     var date = Date(timeIntervalSince1970: 1_798_110_000) // 24 December 2026
     func advance(hours: Int) { date = date.addingTimeInterval(TimeInterval(hours * 3600)) }
+    func advance(seconds: Int) { date = date.addingTimeInterval(TimeInterval(seconds)) }
 }
 
-private struct BrokenStore: BankStore {
-    final class Count: @unchecked Sendable { var writes = 0 }
-    let count = Count()
-    func read() throws -> Data? { throw BankFailure(code: .keychain, message: "no") }
-    func write(_ data: Data) throws { count.writes += 1 }
-    func delete() throws { count.writes += 1 }
+/// Stands in for the old Keychain item. There is no way to write it, as there is none in the helper.
+private final class FakeItem: OldItem, @unchecked Sendable {
+    var data: Data?
+    var refuses = false
+    var deletes = 0
+    init(_ data: Data?) { self.data = data }
+    func read() throws -> Data? {
+        if refuses { throw BankFailure(code: .keychain, message: "no") }
+        return data
+    }
+    func delete() throws {
+        if refuses { throw BankFailure(code: .keychain, message: "no") }
+        deletes += 1
+        data = nil
+    }
 }
 
 private struct Checker {
@@ -93,9 +106,6 @@ private func mapped(_ changes: [String: Any?]) -> BankRow? {
 /// The checks behind `--selftest` and the XPC `selfCheck`.
 public func bankSelfCheck() async -> [BankCheckLine] {
     var c = Checker()
-    // A name of this run's own, so that two runs at once cannot disturb each other.
-    let store = KeychainStore(service: BankNames.service + ".selftest." + UUID().uuidString)
-    defer { try? store.delete() }
 
     let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048] as CFDictionary
     guard let privateKey = SecKeyCreateRandomKey(attributes, nil), let publicKey = SecKeyCopyPublicKey(privateKey),
@@ -110,26 +120,65 @@ public func bankSelfCheck() async -> [BankCheckLine] {
     checkMapping(&c)
     checkPasted(&c)
     checkKeys(&c, pkcs1: pkcs1, publicKey: publicKey)
-    await checkLink(&c, pem: pem("PRIVATE KEY", pkcs8(pkcs1)), store: store)
-
-    let broken = BrokenStore()
-    let unread = BankService(store: broken, transport: FakeBank())
-    let a = await bankReply { try await unread.status() }
-    let b = await bankReply { try await unread.setUp(applicationID: "abc", pem: pem("RSA PRIVATE KEY", pkcs1)) }
-    let d = await bankReply { try await unread.disconnect() }
-    let codes = [
-        (try? JSONDecoder().decode(BankReply<BankStatus>.self, from: a))?.failure?.code,
-        (try? JSONDecoder().decode(BankReply<BankStatus>.self, from: b))?.failure?.code,
-        (try? JSONDecoder().decode(BankReply<BankDisconnection>.self, from: d))?.failure?.code,
-    ]
-    c.check("a Keychain that cannot be read is an error and nothing is changed",
-            codes.allSatisfy { $0 == .keychain } && broken.count.writes == 0)
-
-    try? store.delete()
-    let removed: Bool
-    do { removed = try store.read() == nil } catch { removed = false }
-    c.check("the self-test Keychain item is removed", removed)
+    await checkLink(&c, pem: pem("PRIVATE KEY", pkcs8(pkcs1)))
+    await checkShapes(&c, pkcs1: pkcs1)
+    await checkCancel(&c, pkcs1: pkcs1)
+    await checkOldItem(&c, pkcs1: pkcs1)
     return c.lines
+}
+
+private func checkCancel(_ c: inout Checker, pkcs1: Data) async {
+    var record = BankRecord(appID: "app-1", key: pkcs1)
+    record.sessionID = "session-1"
+    record.accounts = [StoredAccount(uid: "uid-1", hash: "a", name: "Conta", ibanTail: "123"),
+                       StoredAccount(uid: "uid-2", hash: "b", name: "Conta", ibanTail: "456")]
+    let bank = FakeBank()
+    bank.holds = true
+    let service = BankService(old: FakeItem(nil), transport: bank)
+    let sent = record
+    let running = Task { await service.fetch(longest: false, attempt: Date(), record: sent) }
+    for _ in 0..<500 where bank.requests.isEmpty { try? await Task.sleep(nanoseconds: 10_000_000) }
+    running.cancel()
+    let reply = await running.value
+    c.check("a cancelled update asks for nothing more", bank.requests.count == 1 && reply.value == nil && reply.failure != nil)
+
+    bank.holds = false
+    bank.forget()
+    var dotted = true
+    for id in [".", ".."] {
+        record.sessionID = id
+        let answer = await service.disconnect(record: record)
+        dotted = dotted && answer.value?.endedAtBank == false
+    }
+    c.check("a session id of dots asks for nothing", dotted && bank.requests.isEmpty)
+}
+
+private func checkOldItem(_ c: inout Checker, pkcs1: Data) async {
+    let record = BankRecord(appID: "app-1", key: pkcs1)
+    let item = FakeItem(try? JSONEncoder().encode(record))
+    let service = BankService(old: item, transport: FakeBank())
+    let found = await service.oldItem()
+    c.check("the old item is read and left in place",
+            found.value == true && found.record == record && item.data != nil && item.deletes == 0)
+    let removed = await service.removeOldItem()
+    let after = await service.oldItem()
+    c.check("the old item is deleted only when asked", removed.value == true && item.deletes == 1
+            && after.value == false && after.record == nil)
+
+    let damaged = FakeItem(Data("nonsense".utf8))
+    let unread = await BankService(old: damaged, transport: FakeBank()).oldItem()
+    item.refuses = true
+    let refused = await service.oldItem()
+    let kept = await service.removeOldItem()
+    c.check("an old item that cannot be read or deleted is an error and stays",
+            unread.failure?.code == .keychain && damaged.data != nil && damaged.deletes == 0
+            && refused.failure?.code == .keychain && kept.failure?.code == .keychain && kept.value == nil)
+
+    // A name of this run's own, which holds nothing.
+    let none = KeychainItem(service: BankNames.service + ".selftest." + UUID().uuidString)
+    let empty: Bool
+    do { let data = try none.read(); try none.delete(); empty = data == nil } catch { empty = false }
+    c.check("a missing Keychain item reads as none", empty)
 }
 
 private func checkAddresses(_ c: inout Checker) {
@@ -206,8 +255,9 @@ private func checkMapping(_ c: inout Checker) {
         ["transaction_amount": ["currency": "EUR", "amount": 1]], ["credit_debit_indicator": nil],
         ["status": nil], ["booking_date": nil], ["booking_date": "20/12/2026"],
     ]
-    c.check("foreign and unreadable rows are counted as skipped",
-            bad.allSatisfy { BankMapping.row(transaction($0)) == .skipped } && BankMapping.row("text") == .skipped)
+    c.check("foreign rows are refused and unreadable rows are skipped",
+            BankMapping.row(transaction(bad[0])) == .foreign
+            && bad.dropFirst().allSatisfy { BankMapping.row(transaction($0)) == .skipped } && BankMapping.row("text") == .skipped)
 
     c.check("the date is booking, else value, else transaction date",
             mapped(["value_date": "2026-12-18"])?.date == "2026-12-20"
@@ -302,6 +352,59 @@ private func checkKeys(_ c: inout Checker, pkcs1: Data, publicKey: SecKey) {
         unbase64URL(parts[2]) as CFData, nil))
 }
 
+/// Replies shaped like Enable Banking's reference, with things left out, added or unknown.
+private func checkShapes(_ c: inout Checker, pkcs1: Data) async {
+    func amount(_ text: String, _ currency: String = "EUR") -> [String: Any] { ["currency": currency, "amount": text] }
+    let bare: [String: Any] = ["status": "BOOK", "credit_debit_indicator": "DBIT", "booking_date": "2026-12-20",
+                               "transaction_amount": amount("1")]
+    c.check("a row with only the needed fields is read", BankMapping.row(bare) == .row(BankRow(
+        date: "2026-12-20", text: "Bank transaction", cents: -100, pending: false)))
+    var extra = bare
+    extra["new_field"] = ["nested": [1, 2]]
+    extra["transaction_amount"] = ["currency": "EUR", "amount": "1", "new_field": true]
+    c.check("unknown extra fields change nothing", BankMapping.row(extra) == BankMapping.row(bare))
+    c.check("an unknown transaction status is skipped, not counted",
+            BankMapping.row(transaction(["status": "NEWSTATUS"])) == .skipped)
+    c.check("amounts 1, 1.2 and 1.20", ["1", "1.2", "1.20"].map { BankMapping.cents($0, signed: false) } == [100, 120, 120])
+    c.check("a foreign balance after a row is not taken as euros",
+            mapped(["balance_after_transaction": amount("5.00", "USD")]).map { $0.balanceAfterCents == nil } == true)
+
+    func balance(_ type: String, _ currency: String) -> [String: Any] {
+        ["balance_type": type, "balance_amount": amount("7.00", currency), "new_field": "x"]
+    }
+    c.check("a balance only in another currency is noticed",
+            BankMapping.foreignBalance([balance("CLBD", "USD")])
+            && BankMapping.foreignBalance([balance("CLBD", "USD"), balance("CLAV", "EUR")])
+            && !BankMapping.foreignBalance([balance("CLBD", "EUR"), balance("CLAV", "USD")])
+            && !BankMapping.foreignBalance([balance("CLBD", "EUR")]) && !BankMapping.foreignBalance([]))
+
+    var record = BankRecord(appID: "app-1", key: pkcs1)
+    record.sessionID = "session-1"
+    record.accounts = [StoredAccount(uid: "uid-1", hash: "hash-a", name: "Conta", ibanTail: "123")]
+    let bank = FakeBank()
+    let foreign = transaction(["transaction_amount": amount("9.00", "USD")])
+    let euro = bare
+    let dollars = balance("CLBD", "USD")
+    bank.handler = { request in
+        if request.url!.path.hasSuffix("/balances") { return (200, ["balances": [dollars], "new_field": 1]) }
+        // No continuation_key at all on the last page.
+        return (200, ["transactions": [foreign, euro, foreign], "new_field": 1])
+    }
+    let now = Date(timeIntervalSince1970: 1_798_110_000)
+    let service = BankService(old: FakeItem(nil), transport: bank, now: { now })
+    let data = await service.fetch(longest: false, attempt: now, record: record).value?.accounts.first
+    c.check("foreign rows and balances are left out and counted apart",
+            data?.failure == nil && data?.rows.map(\.cents) == [-100] && data?.foreign == 2 && data?.skipped == 0
+            && data?.bookedCents == nil && data?.availableCents == nil && data?.foreignBalance == true)
+
+    bank.handler = { _ in (400, ["error": "SOMETHING_NEW", "message": "free text", "new_field": 1]) }
+    let failed = await service.fetch(longest: false, attempt: now, record: record).value
+    let failure = failed?.accounts.first?.failure
+    c.check("an unknown error code is reported and nothing else changes",
+            failure?.code == .badResponse && failure?.message == "Enable Banking answered with an error (HTTP 400, SOMETHING_NEW)."
+            && failed?.status.connected == true && failed?.status.waitUntil == nil)
+}
+
 /// What the fake bank does next.
 private final class Behaviour: @unchecked Sendable {
     var sessions = 0
@@ -355,45 +458,48 @@ private func fakeAnswers(_ behaviour: Behaviour) -> (URLRequest) -> FakeBank.Ans
 }
 
 /// A whole connection against the fake bank: set up, approve, update, limits and disconnect.
-private func checkLink(_ c: inout Checker, pem key: Data, store: KeychainStore) async {
+private func checkLink(_ c: inout Checker, pem key: Data) async {
     let bank = FakeBank()
     let behaviour = Behaviour()
     bank.handler = fakeAnswers(behaviour)
     let clock = Clock()
-    let service = BankService(store: store, transport: bank, timeZone: TimeZone(identifier: "Europe/Lisbon")!,
+    let service = BankService(old: FakeItem(nil), transport: bank, timeZone: TimeZone(identifier: "Europe/Lisbon")!,
                               now: { clock.date })
     var replies = Data()
+    /// The record as the app keeps it between requests.
+    var saved: BankRecord?
 
-    func record() -> BankRecord? {
-        guard let data = (try? store.read()) ?? nil else { return nil }
-        return try? JSONDecoder().decode(BankRecord.self, from: data)
-    }
-    func nothingStored() -> Bool {
-        do { return try store.read() == nil } catch { return false }
-    }
-    func pretendSession(_ id: String) {
-        guard var saved = record() else { return }
-        saved.sessionID = id
-        if let data = try? JSONEncoder().encode(saved) { try? store.write(data) }
-    }
-    /// Through the same JSON reply the app gets.
-    func keep<T: Codable>(_ work: () async throws -> T) async -> BankReply<T> {
-        let data = await bankReply(work)
+    func record() -> BankRecord? { saved }
+    func pretendSession(_ id: String) { saved?.sessionID = id }
+    /// Through the same JSON reply the app gets, and kept as the app keeps it.
+    func keep<T: Codable>(_ reply: BankReply<T>) async -> BankReply<T> {
+        let data = bankData(reply)
         replies.append(data)
-        return (try? JSONDecoder().decode(BankReply<T>.self, from: data)) ?? BankReply()
+        let back = (try? JSONDecoder().decode(BankReply<T>.self, from: data)) ?? BankReply()
+        if let new = back.record { saved = new }
+        if let old = back.retired { _ = await service.disconnect(record: old) }
+        return back
     }
     func setUp(_ id: String, _ pem: Data) async -> BankReply<BankStatus> {
-        await keep { try await service.setUp(applicationID: id, pem: pem) }
+        await keep(await service.setUp(applicationID: id, pem: pem, record: saved))
     }
-    func begin() async -> BankReply<BankAuthorization> { await keep { try await service.beginAuthorization() } }
+    func begin() async -> BankReply<BankAuthorization> { await keep(await service.beginAuthorization(record: saved)) }
     func finish(_ address: String) async -> BankReply<BankStatus> {
-        await keep { try await service.finishAuthorization(pastedAddress: address) }
+        await keep(await service.finishAuthorization(pastedAddress: address, record: saved))
     }
     func fetch(_ longest: Bool = false) async -> BankReply<BankFetch> {
-        await keep { try await service.fetch(longest: longest) }
+        // Each update has its own time, and the app counts it before asking.
+        clock.advance(seconds: 1)
+        let time = clock.date
+        saved?.countAttempt(time)
+        return await keep(await service.fetch(longest: longest, attempt: time, record: saved))
     }
-    func status() async -> BankReply<BankStatus> { await keep { try await service.status() } }
-    func disconnect() async -> BankReply<BankDisconnection> { await keep { try await service.disconnect() } }
+    func status() async -> BankReply<BankStatus> { await keep(await service.status(record: saved)) }
+    func disconnect() async -> BankReply<BankDisconnection> {
+        let reply = await keep(await service.disconnect(record: saved))
+        saved = nil
+        return reply
+    }
     func approve(_ code: String) async -> BankReply<BankStatus> {
         _ = await begin()
         return await finish("\(BankNames.redirect)?code=\(code)&state=\(record()?.pendingState ?? "")")
@@ -410,15 +516,15 @@ private func checkLink(_ c: inout Checker, pem key: Data, store: KeychainStore) 
     let badID = await setUp("a b/c", key)
     let noID = await setUp("", key)
     let badKey = await setUp("app-1", Data("nonsense".utf8))
-    c.check("a bad id or key is refused and nothing is stored",
-            [badID, noID, badKey].allSatisfy { $0.failure?.code == .badKey } && nothingStored())
+    c.check("a bad id or key is refused and nothing is kept",
+            [badID, noID, badKey].allSatisfy { $0.failure?.code == .badKey && $0.record == nil } && record() == nil)
     behaviour.listStatus = 403
     let inactive = await setUp("app-1", key)
-    c.check("a key Enable Banking refuses is not stored", inactive.failure?.code == .badKey && nothingStored())
+    c.check("a key Enable Banking refuses is not kept", inactive.failure?.code == .badKey && record() == nil)
     behaviour.listStatus = 200
     let ready = await setUp("app-1", key)
-    c.check("set up stores the key",
-            ready.value?.hasKey == true && ready.value?.connected == false && record()?.appID == "app-1")
+    c.check("set up hands back the key",
+            ready.value?.hasKey == true && ready.value?.connected == false && ready.record?.appID == "app-1")
 
     let begun = await begin()
     let state = record()?.pendingState ?? ""
@@ -483,32 +589,28 @@ private func checkLink(_ c: inout Checker, pem key: Data, store: KeychainStore) 
             && broken?.failure?.code == .badResponse && broken?.bookedCents == nil)
     behaviour.failSecondPage = false
 
-    // Three updates are counted, so six asked at once may add only one more.
-    let together = await withTaskGroup(of: BankFetch?.self) { group in
-        for _ in 0..<6 { group.addTask { try? await service.fetch(longest: false) } }
-        var results: [BankFetch] = []
-        for await result in group { if let result { results.append(result) } }
-        return results
-    }
-    let outcomes = together.compactMap { $0.accounts.first }
-    c.check("at most 4 updates in 24 hours, also when asked at once", outcomes.count == 6
-            && outcomes.filter { $0.failure == nil }.count == 1
-            && outcomes.filter { $0.failure?.code == .dailyLimit }.count == 5)
+    // Three updates are counted, so only one more may be asked.
+    let fourth = await fetch()
+    c.check("an attempt counted by the app is counted once", fourth.value?.accounts.first?.failure == nil
+            && fourth.value?.accounts.first?.account.updatesToday == 4)
     bank.forget()
     let limited = await fetch()
+    let oldest = record()?.accounts.first?.recent(clock.date).first
     c.check("over the limit nothing is asked and the end is given", bank.requests.isEmpty
-            && limited.value?.accounts.first?.failure?.until == clock.date.addingTimeInterval(86_400)
+            && limited.value?.accounts.first?.failure?.code == .dailyLimit
+            && limited.value?.accounts.first?.failure?.until == oldest?.addingTimeInterval(86_400)
             && limited.value?.status.accounts.first?.updatesToday == 4)
 
     clock.advance(hours: 25)
     behaviour.balanceStatus = 400
     behaviour.errorName = "ASPSP_RATE_LIMIT_EXCEEDED"
     let rate = await fetch()
+    let waitEnds = clock.date.addingTimeInterval(6 * 3600)
     bank.forget()
     let held = await fetch()
     let heldBegin = await begin()
     c.check("a rate limit means no requests for 6 hours", rate.value?.accounts.first?.failure?.code == .rateLimited
-            && rate.value?.status.waitUntil == clock.date.addingTimeInterval(6 * 3600)
+            && rate.value?.status.waitUntil == waitEnds && record()?.waitUntil == waitEnds
             && held.failure?.code == .rateLimited && heldBegin.failure?.code == .rateLimited && bank.requests.isEmpty)
     clock.advance(hours: 7)
     behaviour.balanceStatus = 429
@@ -527,7 +629,17 @@ private func checkLink(_ c: inout Checker, pem key: Data, store: KeychainStore) 
     let renewed = await approve("again")
     c.check("renewing keeps the account and ends the old session",
             renewed.value?.accounts.first?.key == "hash-a" && renewed.value?.accounts.first?.updatesToday == 1
+            && renewed.retired?.sessionID == "session-1"
             && bank.requests.contains { $0.httpMethod == "DELETE" && $0.url!.path == "/sessions/session-1" })
+
+    // Asked straight of the helper, so that nobody ends the replaced session.
+    _ = await begin()
+    bank.forget()
+    let replaced = await service.finishAuthorization(
+        pastedAddress: "\(BankNames.redirect)?code=c&state=\(record()?.pendingState ?? "")", record: record())
+    c.check("the helper ends no session before the app has saved the new record",
+            replaced.retired != nil && replaced.record != nil && !bank.requests.contains { $0.httpMethod == "DELETE" })
+    if let new = replaced.record { saved = new }
 
     for name in ["EXPIRED_SESSION", "CLOSED_SESSION", "REVOKED_SESSION"] {
         pretendSession("session-x")
@@ -536,21 +648,22 @@ private func checkLink(_ c: inout Checker, pem key: Data, store: KeychainStore) 
         let ended = await fetch()
         let current = await status()
         c.check("\(name) means not connected",
-                ended.failure?.code == .notConnected && current.value?.connected == false)
+                ended.failure?.code == .notConnected && ended.record != nil && ended.record?.sessionID == nil
+                && current.value?.connected == false)
     }
     behaviour.balanceStatus = 200
 
     let sameID = await setUp("app-1", key)
     let kept = record()?.accounts.count
     pretendSession("session-y")
-    let before = (try? store.read()) ?? nil
+    let before = record()
     var untouched = before != nil
     for status in [401, 403, 429, 500] {
         behaviour.listStatus = status
         for id in ["app-1", "app-2"] {
             let failed = await setUp(id, key)
-            let left = (try? store.read()) ?? nil
-            untouched = untouched && failed.failure != nil && left == before
+            untouched = untouched && failed.failure != nil && failed.record == nil && failed.retired == nil
+                && record() == before
         }
     }
     behaviour.listStatus = 200
@@ -577,16 +690,14 @@ private func checkLink(_ c: inout Checker, pem key: Data, store: KeychainStore) 
     behaviour.balanceStatus = 200
     bank.forget()
     let gone = await disconnect()
-    c.check("disconnect ends the session, also during a wait, and removes the item", waits && gone.value?.endedAtBank == true && !session.isEmpty
-            && bank.requests.map { "\($0.httpMethod ?? "") \($0.url!.path)" } == ["DELETE /sessions/\(session)"]
-            && nothingStored())
+    c.check("disconnect ends the session, also during a wait", waits && gone.value?.endedAtBank == true && !session.isEmpty
+            && bank.requests.map { "\($0.httpMethod ?? "") \($0.url!.path)" } == ["DELETE /sessions/\(session)"])
 
     _ = await setUp("app-1", key)
     _ = await approve("z")
     behaviour.failDelete = true
     let stuck = await disconnect()
-    c.check("the item is removed even if the bank cannot be told",
-            stuck.value?.endedAtBank == false && nothingStored())
+    c.check("a bank that cannot be told is reported", stuck.value?.endedAtBank == false)
 
     let everything = String(decoding: replies, as: UTF8.self)
     c.check("no reply holds an IBAN or account number",

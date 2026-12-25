@@ -20,7 +20,7 @@ struct CategoriesScreen: View {
             ForEach(store.data.categories) { c in
                 Card {
                     HStack(spacing: 12) {
-                        Image(systemName: c.symbol).frame(width: 22)
+                        Image(systemName: c.symbol).frame(width: 22).accessibilityHidden(true)
                         Text(c.name).font(.headline)
                         Text(c.tax.map { "IRS: \($0.rawValue)" } ?? "No IRS sector").quiet()
                         Spacer()
@@ -59,13 +59,13 @@ private struct RuleList: View {
         } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 8)], alignment: .leading, spacing: 8) {
                 ForEach(rules) { r in
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text(r.contains).lineLimit(1).help(r.contains)
                         Spacer(minLength: 0)
                         Button { store.change { $0.removeRule(r.id) } } label: { Image(systemName: "xmark").quiet() }
                             .buttonStyle(.plain).help("Remove rule").accessibilityLabel("Remove rule \(r.contains)")
                     }
-                    .padding(.horizontal, 9).padding(.vertical, 5)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Theme.paper, in: RoundedRectangle(cornerRadius: 6))
                 }
             }
@@ -73,6 +73,7 @@ private struct RuleList: View {
         HStack {
             TextField("New rule for \(category.name)", text: $words, prompt: Text("Word or name"))
                 .labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 260).onSubmit(add)
+                .accessibilityLabel("New rule for \(category.name)")
             Button("Add rule", action: add).disabled(words.folded.isEmpty)
             if let owner { Text("Now in \(owner.name). Adding moves it here.").foregroundStyle(Theme.clay) }
         }

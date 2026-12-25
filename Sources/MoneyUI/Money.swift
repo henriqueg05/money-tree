@@ -23,13 +23,20 @@ public extension EnvironmentValues {
     }
 }
 
-/// An amount of money on screen.
+/// An amount of money on screen. Its digits roll when it changes, never while it is hidden.
 public struct Amount: View {
     @Environment(\.moneyDisplay) private var display
+    @MayMove private var mayMove
     let cents: Int
     let sign: Bool
     public init(_ cents: Int, sign: Bool = false) { self.cents = cents; self.sign = sign }
-    public var body: some View { Text(display?.text(cents, sign: sign) ?? MoneyDisplay.hiddenText) }
+    public var body: some View {
+        // Hiding must be immediate: a rolling change to the hidden form would still show digits.
+        let rolls = mayMove && display?.hidden == false
+        Text(display?.text(cents, sign: sign) ?? MoneyDisplay.hiddenText)
+            .contentTransition(rolls ? .numericText(value: Double(cents)) : .identity)
+            .animation(rolls ? .snappy(duration: Theme.Motion.settle) : nil, value: cents)
+    }
 }
 
 /// A money field that keeps what was typed until it is a valid amount.

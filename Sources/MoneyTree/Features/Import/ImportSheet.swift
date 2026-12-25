@@ -12,9 +12,17 @@ struct ImportSheet: View {
     @State private var result: String?
     @State private var keepToday = true
     @State private var details = false
+    /// Answers to "Replaced by the bank?", by the id of the charge. The file's rows get new ids on each read.
+    @State private var answers: [UUID: ReplacementAnswer] = [:]
+    /// Answers to "Same payment?", by the id of the row in the app.
+    @State private var same: [UUID: SameAnswer] = [:]
+
+    /// A file to read as soon as the sheet appears, such as one dropped on the window.
+    private let file: URL?
 
     /// A statement, an account and what the import said can be given, so that snapshots need no file.
-    init(statement: Statement? = nil, account: UUID? = nil, result: String? = nil) {
+    init(statement: Statement? = nil, account: UUID? = nil, result: String? = nil, file: URL? = nil) {
+        self.file = file
         _statement = State(initialValue: statement)
         _account = State(initialValue: account)
         _result = State(initialValue: result)
@@ -28,11 +36,11 @@ struct ImportSheet: View {
             } else if statement != nil {
                 mapping
             } else {
-                Text("In Montepio's online banking, export your movements. If the file is Excel, open it in LibreOffice, Numbers or Excel and save it as CSV.")
+                Text("In Montepio's online banking, export your movements. A CSV file is best, and some .xls files work as they are. If yours is an Excel file that cannot be read, save it as CSV first.")
                     .quiet().fixedSize(horizontal: false, vertical: true)
                 Text("The file is read on this Mac and is not sent anywhere. Delete it from Downloads afterwards, because the bank's file is not encrypted.")
                     .quiet().fixedSize(horizontal: false, vertical: true)
-                if let error { Text(error).foregroundStyle(Theme.clay) }
+                if let error { Text(error).foregroundStyle(Theme.clay).fixedSize(horizontal: false, vertical: true) }
                 HStack {
                     Spacer()
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -41,16 +49,22 @@ struct ImportSheet: View {
             }
         }
         .padding(22).frame(width: 640)
-        .onAppear { if account == nil { account = store.data.accounts.first?.id } }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.commaSeparatedText, .plainText, .tabSeparatedText]) { r in
+        .onAppear {
+            if account == nil { account = store.data.accounts.first?.id }
+            if let file, statement == nil, result == nil { load(.success(file)) }
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: statementTypes) { r in
             guard case .success = r else { return }
-            guard let s = readStatement(r) else {
-                error = "No table with a date and an amount was found in that file. Check that it is a CSV of movements."
-                return
-            }
-            statement = s
+            load(r)
         }
         .sheet(isPresented: $details) { CheckSheet(statement: statement, account: account) }
+    }
+
+    private func load(_ picked: Result<URL, Error>) {
+        switch readStatement(picked) {
+        case .success(let s): statement = s
+        case .failure(let f): error = f.message
+        }
     }
 
     /// What the import did, and how the account now compares with the file.
@@ -95,7 +109,13 @@ struct ImportSheet: View {
         let s = statement!
         let read = account.map { s.read(account: $0) } ?? (rows: [], problems: [])
         let found = read.rows.map(\.transaction)
-        let older = account.map { store.data.olderRows(in: found, account: $0) } ?? (count: 0, cents: 0)
+        let asked = account.map { store.data.replacements(in: found, account: $0) } ?? []
+        let pairs = account.map { store.data.samePayments(in: found, account: $0) } ?? []
+        // Rows of the file that will not be added as they are.
+        let notAdded = Set(asked.filter { answers[$0.id] == .swap }.map(\.row.id)
+            + pairs.filter { same[$0.id] == .same }.map(\.row.id))
+        let older = account.map { store.data.olderRows(in: found.filter { !notAdded.contains($0.id) }, account: $0) }
+            ?? (count: 0, cents: 0)
         ColumnPickers(accountTitle: "Into account", account: $account,
                       statement: Binding(get: { statement ?? s }, set: { statement = $0 }))
         VStack(alignment: .leading, spacing: 6) {
@@ -105,14 +125,16 @@ struct ImportSheet: View {
                     Text(t.text).lineLimit(1)
                     if t.isPending { Label("Pending", systemImage: "clock").quiet().fixedSize() }
                     Spacer()
-                    // The one place that hiding amounts leaves alone: it is the file being checked before it is imported.
-                    Text(store.covered ? MoneyDisplay.hiddenText : Money.format(t.cents, sign: true)).monospacedDigit()
+                    previewAmount(t.cents)
                 }
             }
             Text("\(found.count) readable rows").quiet()
         }
+        brokenWarning(found.filter { $0.text.looksBroken }.count)
         if s.ready { skippedRows(read.problems.filter { !$0.stillRead }) }
         else { Text("Choose the date, description and amount columns.").foregroundStyle(Theme.clay) }
+        if !pairs.isEmpty { sameQuestions(pairs) }
+        if !asked.isEmpty { questions(asked) }
         if older.count > 0 {
             VStack(alignment: .leading, spacing: 6) {
                 Text("\(older.count) new \(older.count == 1 ? "row is" : "rows are") from before this account's history begins or from its first day, \(store.money(older.cents, sign: true)) in all.")
@@ -132,10 +154,90 @@ struct ImportSheet: View {
             Button("Import") {
                 guard let account else { return }
                 var done = Merged()
-                store.change { done = $0.merge(found, into: account, keepingTodaysBalance: keepToday) }
+                store.change {
+                    done = $0.merge(found, into: account, keepingTodaysBalance: keepToday, answers: answers, same: same)
+                }
                 let settled = done.settled == 0 ? "" : " Settled \(done.settled) pending \(done.settled == 1 ? "row" : "rows")."
-                result = "Added \(done.added).\(settled) \(found.count - done.added - done.settled) were already here."
-            }.keyboardShortcut(.defaultAction).disabled(found.isEmpty)
+                let swapped = done.replaced == 0 ? "" : " Swapped \(done.replaced * 2) rows for \(done.replaced)."
+                let held = done.held == 0 ? "" : " \(done.held) could not be changed and \(done.held == 1 ? "was" : "were") not added."
+                result = "Added \(done.added).\(settled)\(swapped)\(held) \(found.count - done.added - done.settled - done.replaced - done.held) were already here."
+            }.keyboardShortcut(.defaultAction)
+                .disabled(found.isEmpty || asked.contains { answers[$0.id] == nil } || pairs.contains { same[$0.id] == nil })
+        }
+    }
+
+    @ViewBuilder private func brokenWarning(_ count: Int) -> some View {
+        if count > 0 {
+            Text("\(count) \(count == 1 ? "description has" : "descriptions have") broken characters. Export the statement from the bank again before importing.")
+                .foregroundStyle(Theme.clay).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // The one place that hiding amounts leaves alone: it is the file being checked before it is imported.
+    private func previewAmount(_ cents: Int) -> some View {
+        Text(store.covered ? MoneyDisplay.hiddenText : Money.format(cents, sign: true)).monospacedDigit()
+    }
+
+    /// Rows of the file that may be rows here under other text. Import waits until each is answered.
+    @ViewBuilder private func sameQuestions(_ pairs: [SamePayment]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Same payment?").font(.headline).foregroundStyle(Theme.clay).accessibilityAddTraits(.isHeader)
+            Text("Same day and amount as in the app, with another description.")
+                .quiet().fixedSize(horizontal: false, vertical: true)
+            if pairs.count > 2 {
+                ScrollView { LazyVStack(alignment: .leading, spacing: 12) { ForEach(pairs) { sameQuestion($0) } } }
+                    .frame(height: 180)
+            } else {
+                ForEach(pairs) { sameQuestion($0) }
+            }
+        }
+    }
+
+    private func sameQuestion(_ s: SamePayment) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            questionRow(s.here, "In the app")
+            questionRow(s.row, "In this file")
+            Picker("Same payment?", selection: Binding(get: { same[s.id] }, set: { same[s.id] = $0 })) {
+                Text("Same").tag(SameAnswer?.some(.same))
+                Text("Two payments").tag(SameAnswer?.some(.two))
+            }.pickerStyle(.radioGroup).horizontalRadioGroupLayout().labelsHidden()
+        }
+    }
+
+    private func questionRow(_ t: Transaction, _ place: String) -> some View {
+        HStack {
+            Text(t.date.formatted(.dateTime.day().month().year())).quiet().frame(width: 95, alignment: .leading)
+            Text(t.text).lineLimit(1)
+            Spacer()
+            Text(place).quiet().fixedSize()
+            previewAmount(t.cents).frame(width: 90, alignment: .trailing)
+        }
+    }
+
+    /// Rows of the file that may replace two rows here. Import waits until each is answered.
+    @ViewBuilder private func questions(_ asked: [Replacement]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Replaced by the bank?").font(.headline).foregroundStyle(Theme.clay).accessibilityAddTraits(.isHeader)
+            Text("This file has one payment where the app has a payment and a return.")
+                .quiet().fixedSize(horizontal: false, vertical: true)
+            if asked.count > 2 {
+                ScrollView { LazyVStack(alignment: .leading, spacing: 12) { ForEach(asked) { question($0) } } }
+                    .frame(height: 220)
+            } else {
+                ForEach(asked) { question($0) }
+            }
+        }
+    }
+
+    private func question(_ r: Replacement) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            questionRow(r.charge, "In the app")
+            questionRow(r.refund, "In the app")
+            questionRow(r.row, "In this file")
+            Picker("Replaced by the bank?", selection: Binding(get: { answers[r.id] }, set: { answers[r.id] = $0 })) {
+                Text("Swap the two for the one").tag(ReplacementAnswer?.some(.swap))
+                Text("Keep all three").tag(ReplacementAnswer?.some(.keepAll))
+            }.pickerStyle(.radioGroup).horizontalRadioGroupLayout().labelsHidden()
         }
     }
 }

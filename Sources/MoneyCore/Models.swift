@@ -251,8 +251,8 @@ public struct VaultData: Codable {
         guard let r = Calendar.current.dateInterval(of: .month, for: month) else { return [] }
         return transactions.filter { $0.date >= r.start && $0.date < r.end && !$0.isTransfer }
     }
-    public func income(_ month: Date) -> Int { inMonth(month).reduce(0) { $0 + max(0, $1.cents) } }
-    public func spent(_ month: Date) -> Int { inMonth(month).reduce(0) { $0 - min(0, $1.cents) } }
+    public func income(_ month: Date) -> Int { sides(month).income }
+    public func spent(_ month: Date) -> Int { sides(month).spent }
     /// Spending per category. Refunds in the same category reduce it.
     public func spentByCategory(_ month: Date) -> [UUID?: Int] {
         var out: [UUID?: Int] = [:]
@@ -330,6 +330,7 @@ public extension VaultData {
     mutating func updateCategory(_ id: UUID, name: String, symbol: String, tax: TaxSector?) -> Bool {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isFree(name, except: id), let i = categories.firstIndex(where: { $0.id == id }) else { return false }
+        if countsAsOneResult(id) { setCountsAsOneResult(true, for: id) }
         categories[i].name = name; categories[i].symbol = symbol; categories[i].tax = tax
         return true
     }
@@ -366,20 +367,21 @@ struct Matcher {
             .map(\.element)
     }
 
-    func category(for text: String) -> UUID? {
-        if let c = exact[text.merchantKey] { return c }
+    /// `key` is the text's merchant key when the caller has it already.
+    func category(for text: String, key: String? = nil) -> UUID? {
+        if let c = exact[key ?? text.merchantKey] { return c }
         let folded = text.folded, t = Array(folded)
         if let r = plain.first(where: { Self.found($0.words, in: t) }) { return r.category }
         return ["TR-IPS", "TRF", "TRANSF", "MB WAY", "MBWAY", "P2P"].contains(where: folded.hasPrefix) ? people : nil
     }
 
     /// At the start of a word. A rule of four characters or fewer must end one too: BAR, not BARBEARIA.
-    private static func found(_ rule: [Character], in text: [Character]) -> Bool {
+    static func found(_ rule: [Character], in text: [Character]) -> Bool {
         func inWord(_ c: Character) -> Bool { c.isLetter || c.isNumber }
         guard rule.count <= text.count else { return false }
         for i in 0...(text.count - rule.count) {
             let end = i + rule.count
-            guard text[i..<end].elementsEqual(rule) else { continue }
+            guard text[i] == rule.first, text[i..<end].elementsEqual(rule) else { continue }
             if i > 0, inWord(rule[0]), inWord(text[i - 1]) { continue }
             if rule.count <= 4, end < text.count, inWord(rule[rule.count - 1]), inWord(text[end]) { continue }
             return true

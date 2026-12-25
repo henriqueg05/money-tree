@@ -14,6 +14,16 @@ struct Gallery: View {
                 Spacer()
                 Button("OK") {}
             }
+            FloatingGroup(spacing: 12) {
+                HStack(spacing: 12) {
+                    Text("A floating piece").padding(12).floating(in: Capsule())
+                    Text("Its neighbour").padding(12).floating(in: RoundedRectangle(cornerRadius: Theme.panelRadius))
+                    Text("Without transparency").padding(12).floating(in: Capsule())
+                        .environment(\.forceReduceTransparency, true)
+                    Text("With more contrast").padding(12).floating(in: Capsule())
+                        .environment(\.forceIncreaseContrast, true)
+                }
+            }
             Card(title: "List rows and amounts") {
                 ListRow(title: "A row that can be opened", detail: "Its second line", action: {}) {
                     Amount(123_456).font(Theme.figureRow).monospacedDigit()
@@ -50,6 +60,7 @@ struct Gallery: View {
                 .frame(height: 230)
             }
         }
+        .background { CanopyLight().ignoresSafeArea() }
         .environment(\.moneyDisplay, shown)
     }
 }

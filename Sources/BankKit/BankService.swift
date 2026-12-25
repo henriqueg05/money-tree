@@ -2,197 +2,228 @@ import BankShared
 import Foundation
 import Security
 
-/// Everything the helper does. One piece of work runs at a time, so updates cannot be counted twice or missed.
-public actor BankService {
-    private let store: BankStore
+/// Everything the helper does. It keeps nothing: each request brings the record, and the reply
+/// takes back any change to it.
+public struct BankService: Sendable {
+    private let old: OldItem
     private let transport: BankTransport
     private let now: @Sendable () -> Date
     private let timeZone: TimeZone
 
-    private var busy = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
-
-    private static let dailyUpdates = 4
     private static let maximumPages = 500
 
     public init() {
-        self.init(store: KeychainStore(service: BankNames.service), transport: SessionTransport())
+        self.init(old: KeychainItem(service: BankNames.service), transport: SessionTransport())
     }
 
-    init(store: BankStore, transport: BankTransport, timeZone: TimeZone = .current,
+    init(old: OldItem, transport: BankTransport, timeZone: TimeZone = .current,
          now: @escaping @Sendable () -> Date = { Date() }) {
-        self.store = store; self.transport = transport; self.timeZone = timeZone; self.now = now
+        self.old = old; self.transport = transport; self.timeZone = timeZone; self.now = now
     }
 
-    // An actor lets other calls in at every await, so each public method takes this turn first.
-    private func take() async {
-        if !busy { busy = true; return }
-        await withCheckedContinuation { waiting.append($0) }
+    private struct State {
+        var record: BankRecord?
+        var retired: BankRecord?
     }
 
-    private func give() {
-        if waiting.isEmpty { busy = false } else { waiting.removeFirst().resume() }
+    /// Runs one piece of work on the request's record. A changed record goes back also after a failure.
+    private func reply<T: Codable>(_ record: BankRecord?, _ work: (inout State) async throws -> T) async -> BankReply<T> {
+        var state = State(record: record)
+        var answer = BankReply<T>()
+        do {
+            answer.value = try await work(&state)
+        } catch let failure as BankFailure {
+            answer.failure = failure
+        } catch {
+            // Never pass on a system error: it can carry an address.
+            answer.failure = BankFailure(code: .badResponse, message: "The bank helper could not finish.")
+        }
+        if state.record != record { answer.record = state.record }
+        answer.retired = state.retired
+        return answer
     }
 
     // MARK: - Public work
 
-    public func status() async throws -> BankStatus {
-        await take(); defer { give() }
-        return status(try load())
+    public func status(record: BankRecord?) async -> BankReply<BankStatus> {
+        await reply(record) { status($0.record) }
     }
 
-    public func setUp(applicationID: String, pem: Data) async throws -> BankStatus {
-        await take(); defer { give() }
-        let id = applicationID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty, id.count <= 100,
-              id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
-        else { throw BankFailure(code: .badKey, message: "The application id may only have letters, numbers and hyphens.") }
-        let key = try BankKey.pkcs1(pem: pem)
-        _ = try BankKey.sign(Data("check".utf8), key: key)
-        let old = try load()
-        var record = old ?? BankRecord(appID: id, key: key)
-        if record.appID != id {
-            record = BankRecord(appID: id, key: key)
-            record.waitUntil = old?.waitUntil
-        }
-        record.key = key
-        // Tried before it is stored: a wrong id or file must not replace a key that works,
-        // and the owner is offered to delete the file right after this.
-        do {
-            _ = try await call("GET", "/aspsps", query: [("country", "PT")], record: &record, saves: false)
-        } catch let failure as BankFailure where failure.code == .badKey {
-            throw BankFailure(code: .badKey, message: "Enable Banking did not accept this id and key, so nothing was changed. Check the id, the file, and that the application is active.")
-        }
-        try save(record)
-        // Nothing here could end the old application's consent later.
-        if var old, old.appID != id, let session = old.sessionID {
-            _ = try? await call("DELETE", "/sessions/" + Self.segment(session), record: &old, saves: false)
-        }
-        return status(record)
-    }
-
-    public func beginAuthorization() async throws -> BankAuthorization {
-        await take(); defer { give() }
-        var record = try required()
-        let list = try await call("GET", "/aspsps", query: [("country", "PT")], record: &record)
-        let bank = try Self.montepio(list["aspsps"] as? [Any] ?? [])
-
-        // The shorter of the bank's maximum and 180 days, less 10 minutes.
-        let allowed = min(bank.validity ?? 90 * 86_400, 180 * 86_400)
-        let until = Date(timeIntervalSince1970: TimeInterval(Int(now().timeIntervalSince1970) + max(allowed - 600, 60)))
-        let state = try Self.randomState()
-        let body: [String: Any] = [
-            "access": ["valid_until": ISO8601DateFormatter().string(from: until)],
-            "aspsp": ["name": bank.name, "country": "PT"],
-            "state": state,
-            "redirect_url": BankNames.redirect,
-            "psu_type": "personal",
-        ]
-        let answer = try await call("POST", "/auth", body: body, record: &record)
-        guard let text = answer["url"] as? String, let url = URL(string: text),
-              url.scheme?.lowercased() == "https", url.host?.isEmpty == false
-        else { throw Self.unexpected }
-        record.pendingState = state
-        record.pendingValidUntil = until
-        try save(record)
-        return BankAuthorization(url: url)
-    }
-
-    public func finishAuthorization(pastedAddress: String) async throws -> BankStatus {
-        await take(); defer { give() }
-        var record = try required()
-        let answer = try Self.parse(pastedAddress)
-        guard let expected = record.pendingState, answer.state == expected else {
-            throw BankFailure(code: .wrongState,
-                              message: "This address is from another attempt. Start the connection again.")
-        }
-        let approved = answer.error == nil && answer.code != nil
-        // During a wait the address is kept, so it can be pasted again later.
-        if approved { try checkWait(record) }
-        // Single use from here on.
-        let requested = record.pendingValidUntil
-        record.pendingState = nil
-        record.pendingValidUntil = nil
-        try save(record)
-
-        guard approved, let code = answer.code else {
-            let reason = BankMapping.clean(answer.description ?? answer.error ?? "", limit: 200)
-            throw BankFailure(code: .bankRefused,
-                              message: reason.isEmpty ? "The bank did not approve." : "The bank did not approve: \(reason)")
-        }
-        let session = try await call("POST", "/sessions", body: ["code": code], record: &record)
-        guard let id = session["session_id"] as? String, Self.safeSegment(id),
-              let list = session["accounts"] as? [Any] else { throw Self.unexpected }
-        let found = list.compactMap(BankMapping.account)
-        guard !found.isEmpty else {
-            // Useless, so it is ended, and the session that worked until now stays.
-            _ = try? await call("DELETE", "/sessions/" + Self.segment(id), record: &record, saves: false)
-            throw BankFailure(code: .bankRefused, message: "The bank approved, but gave no account Money Tree can read.")
-        }
-
-        let previous = record.sessionID
-        let old = record.accounts
-        record.sessionID = id
-        record.accounts = found.map { account in
-            var account = account
-            account.updates = old.first { $0.hash == account.hash }?.updates ?? []
-            return account
-        }
-        let access = session["access"] as? [String: Any]
-        record.validUntil = Self.instant(access?["valid_until"]) ?? requested
-        try save(record)
-
-        if let previous, previous != id {
-            _ = try? await call("DELETE", "/sessions/" + Self.segment(previous), record: &record, saves: false)
-        }
-        return status(record)
-    }
-
-    public func fetch(longest: Bool) async throws -> BankFetch {
-        await take(); defer { give() }
-        var record = try required()
-        guard connected(record) else { throw Self.notConnected }
-        try checkWait(record)
-
-        var results: [BankAccountData] = []
-        for index in record.accounts.indices {
-            let time = now()
-            var failure: BankFailure?
-            var data: BankAccountData?
-            do {
-                try checkWait(record)
-                let recent = record.accounts[index].recent(time)
-                if recent.count >= Self.dailyUpdates {
-                    throw BankFailure(code: .dailyLimit, message: "This account was already updated 4 times in 24 hours.",
-                                      until: recent[recent.count - Self.dailyUpdates].addingTimeInterval(86_400))
-                }
-                // Counted and saved before asking, so a failed or interrupted update still counts.
-                record.accounts[index].updates = recent + [time]
-                try save(record)
-                data = try await account(index, longest: longest, record: &record)
-            } catch let error as BankFailure {
-                if error.code == .notConnected || error.code == .keychain { throw error }
-                failure = error
+    public func setUp(applicationID: String, pem: Data, record: BankRecord?) async -> BankReply<BankStatus> {
+        await reply(record) { state in
+            let id = applicationID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id.count <= 100,
+                  id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
+            else { throw BankFailure(code: .badKey, message: "The application id may only have letters, numbers and hyphens.") }
+            let key = try BankKey.pkcs1(pem: pem)
+            _ = try BankKey.sign(Data("check".utf8), key: key)
+            let old = state.record
+            var trial = old ?? BankRecord(appID: id, key: key)
+            if trial.appID != id {
+                trial = BankRecord(appID: id, key: key)
+                trial.waitUntil = old?.waitUntil
             }
-            let info = record.accounts[index].info(now())
-            results.append(data ?? BankAccountData(account: info, failure: failure))
+            trial.key = key
+            // Tried before it is handed back: a wrong id or file must not replace a key that works,
+            // and the owner is offered to delete the file right after this.
+            do {
+                _ = try await call("GET", "/aspsps", query: [("country", "PT")], record: &trial, keeps: false)
+            } catch let failure as BankFailure where failure.code == .badKey {
+                throw BankFailure(code: .badKey, message: "Enable Banking did not accept this id and key, so nothing was changed. Check the id, the file, and that the application is active.")
+            }
+            state.record = trial
+            // Nothing in the new record could end the old application's consent later.
+            if let old, old.appID != id, old.sessionID != nil { state.retired = old }
+            return status(trial)
         }
-        return BankFetch(accounts: results, status: status(record))
     }
 
-    public func disconnect() async throws -> BankDisconnection {
-        await take(); defer { give() }
-        // A Keychain that cannot be read stops here. A damaged record can still be removed.
-        guard let data = try store.read() else { return BankDisconnection(endedAtBank: false) }
-        var ended = false
-        if var record = try? JSONDecoder().decode(BankRecord.self, from: data), let id = record.sessionID {
+    public func beginAuthorization(record: BankRecord?) async -> BankReply<BankAuthorization> {
+        await reply(record) { state in
+            var record = try required(state.record)
+            defer { state.record = record }
+            let list = try await call("GET", "/aspsps", query: [("country", "PT")], record: &record)
+            let bank = try Self.montepio(list["aspsps"] as? [Any] ?? [])
+
+            // The shorter of the bank's maximum and 180 days, less 10 minutes.
+            let allowed = min(bank.validity ?? 90 * 86_400, 180 * 86_400)
+            let until = Date(timeIntervalSince1970: TimeInterval(Int(now().timeIntervalSince1970) + max(allowed - 600, 60)))
+            let random = try Self.randomState()
+            let body: [String: Any] = [
+                "access": ["valid_until": ISO8601DateFormatter().string(from: until)],
+                "aspsp": ["name": bank.name, "country": "PT"],
+                "state": random,
+                "redirect_url": BankNames.redirect,
+                "psu_type": "personal",
+            ]
+            let answer = try await call("POST", "/auth", body: body, record: &record)
+            guard let text = answer["url"] as? String, let url = URL(string: text),
+                  url.scheme?.lowercased() == "https", url.host?.isEmpty == false
+            else { throw Self.unexpected }
+            record.pendingState = random
+            record.pendingValidUntil = until
+            return BankAuthorization(url: url)
+        }
+    }
+
+    public func finishAuthorization(pastedAddress: String, record given: BankRecord?) async -> BankReply<BankStatus> {
+        await reply(given) { state in
+            var record = try required(state.record)
+            defer { state.record = record }
+            let answer = try Self.parse(pastedAddress)
+            guard let expected = record.pendingState, answer.state == expected else {
+                throw BankFailure(code: .wrongState,
+                                  message: "This address is from another attempt. Start the connection again.")
+            }
+            let approved = answer.error == nil && answer.code != nil
+            // During a wait the address is kept, so it can be pasted again later.
+            if approved { try checkWait(record) }
+            // Single use from here on.
+            let requested = record.pendingValidUntil
+            record.pendingState = nil
+            record.pendingValidUntil = nil
+
+            guard approved, let code = answer.code else {
+                let reason = BankMapping.clean(answer.description ?? answer.error ?? "", limit: 200)
+                throw BankFailure(code: .bankRefused,
+                                  message: reason.isEmpty ? "The bank did not approve." : "The bank did not approve: \(reason)")
+            }
+            let session = try await call("POST", "/sessions", body: ["code": code], record: &record)
+            guard let id = session["session_id"] as? String, Self.safeSegment(id),
+                  let list = session["accounts"] as? [Any] else { throw Self.unexpected }
+            let found = list.compactMap(BankMapping.account)
+            guard !found.isEmpty else {
+                // Useless, so it is ended, and the session that worked until now stays.
+                _ = try? await call("DELETE", "/sessions/" + Self.segment(id), record: &record, keeps: false)
+                throw BankFailure(code: .bankRefused, message: "The bank approved, but gave no account Money Tree can read.")
+            }
+
+            let previous = record
+            record.sessionID = id
+            record.accounts = found.map { account in
+                var account = account
+                account.updates = previous.accounts.first { $0.hash == account.hash }?.updates ?? []
+                return account
+            }
+            let access = session["access"] as? [String: Any]
+            record.validUntil = Self.instant(access?["valid_until"]) ?? requested
+
+            if let ended = previous.sessionID, ended != id { state.retired = previous }
+            return status(record)
+        }
+    }
+
+    public func fetch(longest: Bool, attempt: Date, record given: BankRecord?) async -> BankReply<BankFetch> {
+        await reply(given) { state in
+            var record = try required(state.record)
+            defer { state.record = record }
+            // The app counted this attempt already. It is taken off here, and counted again
+            // only for an account that is really asked for.
+            for i in record.accounts.indices {
+                if let at = record.accounts[i].updates.firstIndex(where: { abs($0.timeIntervalSince(attempt)) < 0.001 }) {
+                    record.accounts[i].updates.remove(at: at)
+                }
+            }
+            guard connected(record) else { throw Self.notConnected }
+            try checkWait(record)
+
+            var results: [BankAccountData] = []
+            for index in record.accounts.indices {
+                try Task.checkCancellation()
+                var failure: BankFailure?
+                var data: BankAccountData?
+                do {
+                    try checkWait(record)
+                    let recent = record.accounts[index].recent(now())
+                    if recent.count >= BankRecord.dailyUpdates {
+                        throw BankFailure(code: .dailyLimit, message: "This account was already updated 4 times in 24 hours.",
+                                          until: recent[recent.count - BankRecord.dailyUpdates].addingTimeInterval(86_400))
+                    }
+                    // Counted before asking, so a failed or interrupted update still counts.
+                    record.accounts[index].updates = recent + [attempt]
+                    data = try await account(index, longest: longest, record: &record)
+                } catch let error as BankFailure {
+                    if error.code == .notConnected || error.code == .keychain { throw error }
+                    failure = error
+                }
+                let info = record.accounts[index].info(now())
+                results.append(data ?? BankAccountData(account: info, failure: failure))
+            }
+            return BankFetch(accounts: results, status: status(record))
+        }
+    }
+
+    public func disconnect(record: BankRecord?) async -> BankReply<BankDisconnection> {
+        await reply(record) { state in
+            guard var record = state.record, let id = record.sessionID else { return BankDisconnection(endedAtBank: false) }
+            var ended = false
             do {
-                _ = try await call("DELETE", "/sessions/" + Self.segment(id), record: &record, saves: false)
+                _ = try await call("DELETE", "/sessions/" + Self.segment(id), record: &record, keeps: false)
                 ended = true
             } catch {}
+            return BankDisconnection(endedAtBank: ended)
         }
-        try store.delete()
-        return BankDisconnection(endedAtBank: ended)
+    }
+
+    // MARK: - The old item
+
+    /// Hands what the helper used to keep to the app. Nothing is changed.
+    public func oldItem() async -> BankReply<Bool> {
+        await reply(nil) { state in
+            guard let data = try old.read() else { return false }
+            guard let record = try? JSONDecoder().decode(BankRecord.self, from: data) else {
+                throw BankFailure(code: .keychain, message: "What is stored for the bank link cannot be read.")
+            }
+            state.record = record
+            return true
+        }
+    }
+
+    public func removeOldItem() async -> BankReply<Bool> {
+        await reply(nil) { _ in
+            try old.delete()
+            return true
+        }
     }
 
     // MARK: - One account
@@ -209,6 +240,7 @@ public actor BankService {
         let base = longest ? [("strategy", "longest")] : [("date_from", day(daysAgo: 30))]
         var rows: [BankRow] = []
         var skipped = 0
+        var foreign = 0
         var seen: Set<String> = []
         var next: String?
         repeat {
@@ -218,6 +250,7 @@ public actor BankService {
             for item in list {
                 switch BankMapping.row(item) {
                 case .row(let row): rows.append(row)
+                case .foreign: foreign += 1
                 case .skipped: skipped += 1
                 case .dropped: break
                 }
@@ -230,7 +263,8 @@ public actor BankService {
 
         let money = BankMapping.balances(balances)
         return BankAccountData(account: record.accounts[index].info(now()), bookedCents: money.booked,
-                               availableCents: money.available, rows: rows, skipped: skipped)
+                               availableCents: money.available, rows: rows, skipped: skipped,
+                               foreign: foreign, foreignBalance: BankMapping.foreignBalance(balances))
     }
 
     private func day(daysAgo: Int) -> String {
@@ -266,9 +300,11 @@ public actor BankService {
 
     private static func safeSegment(_ text: String) -> Bool { !text.isEmpty && text != "." && text != ".." }
 
-    /// The only place a request is made. With `saves` false the record is left alone, whatever the answer.
+    /// The only place a request is made. With `keeps` false the record is left alone, whatever the answer.
     private func call(_ method: String, _ path: String, query: [(String, String)] = [], body: [String: Any]? = nil,
-                      record: inout BankRecord, saves: Bool = true) async throws -> [String: Any] {
+                      record: inout BankRecord, keeps: Bool = true) async throws -> [String: Any] {
+        // The app cancels when it locks, and nothing more is asked after that.
+        try Task.checkCancellation()
         // Ending a consent asks the bank for no data, so it does not wait.
         if method != "DELETE" { try checkWait(record) }
         var parts = URLComponents()
@@ -278,7 +314,9 @@ public actor BankService {
         if !query.isEmpty {
             parts.percentEncodedQuery = query.map { Self.segment($0.0) + "=" + Self.segment($0.1) }.joined(separator: "&")
         }
-        guard let url = parts.url, BankGuard.allows(url) else { throw Self.unexpected }
+        // Percent-encoding leaves dots alone, and a "." or ".." part would ask another endpoint.
+        guard !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              let url = parts.url, BankGuard.allows(url) else { throw Self.unexpected }
         var request = URLRequest(url: url)
         request.httpMethod = method
         let token = try BankKey.token(applicationID: record.appID, key: record.key, now: now())
@@ -294,6 +332,7 @@ public actor BankService {
         do {
             (data, response) = try await transport.send(request)
         } catch {
+            try Task.checkCancellation()
             throw BankFailure(code: .network, message: "Could not reach Enable Banking.")
         }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -307,17 +346,11 @@ public actor BankService {
         let code = object?["error"] as? String ?? ""
         if status == 429 || code == "ASPSP_RATE_LIMIT_EXCEEDED" {
             let until = now().addingTimeInterval(6 * 3600)
-            if saves {
-                record.waitUntil = until
-                try save(record)
-            }
+            if keeps { record.waitUntil = until }
             throw Self.waitFailure(until)
         }
         if Self.endedSessions.contains(code) {
-            if saves {
-                record.sessionID = nil
-                try save(record)
-            }
+            if keeps { record.sessionID = nil }
             throw Self.notConnected
         }
         if status == 401 || status == 403 {
@@ -334,22 +367,12 @@ public actor BankService {
 
     // MARK: - Record
 
-    private func load() throws -> BankRecord? {
-        guard let data = try store.read() else { return nil }
-        guard let record = try? JSONDecoder().decode(BankRecord.self, from: data) else {
-            throw BankFailure(code: .keychain, message: "What is stored for the bank link cannot be read.")
-        }
-        return record
-    }
-
-    private func required() throws -> BankRecord {
-        guard let record = try load() else {
+    private func required(_ record: BankRecord?) throws -> BankRecord {
+        guard let record else {
             throw BankFailure(code: .notSetUp, message: "The bank link is not set up yet.")
         }
         return record
     }
-
-    private func save(_ record: BankRecord) throws { try store.write(try JSONEncoder().encode(record)) }
 
     private func connected(_ record: BankRecord) -> Bool {
         guard record.sessionID != nil else { return false }

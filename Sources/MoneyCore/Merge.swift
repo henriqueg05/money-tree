@@ -34,27 +34,53 @@ public extension VaultData {
 }
 
 extension VaultData {
-    func plan(_ incoming: [Transaction]) -> MergePlan {
+    /// Which rows of a file are already here, and the places in `transactions` they use, none of them in
+    /// `reserved`. The merge and every question about a file go by this.
+    func alreadyHere(_ incoming: [Transaction], reserved: Set<Int> = []) -> (known: [Bool], used: Set<Int>) {
+        // What one row here can stand for once: a day and an amount, however it is worded.
+        // A row that replaced two stands for each of those as well.
+        struct Slot: Hashable { let index: Int; let payment: Substring }
         func key(_ account: UUID, _ row: String) -> String { "\(account)|\(row)" }
+        func slot(_ i: Int, _ row: String) -> Slot {
+            Slot(index: i, payment: row[..<(row.range(of: "|", range: row.range(of: "|")!.upperBound..<row.endIndex)!.lowerBound)])
+        }
+        let extra = otherKeys, worded = sameKeys
         // A booked row is only already here as a booked one, or it could never settle its pending version.
         // A pending row is already here as any row, or as what a settled row used to be.
-        var booked: [String: Int] = [:], any: [String: Int] = [:]
-        for t in transactions {
-            let k = key(t.accountID, t.sameRowKey)
-            any[k, default: 0] += 1
-            if !t.isPending { booked[k, default: 0] += 1 }
-            if let was = t.wasPending.map({ key(t.accountID, $0) }), was != k { any[was, default: 0] += 1 }
-        }
-        var seen: [String: Int] = [:]
-        var isNew = Array(repeating: false, count: incoming.count)
-        for pendingTurn in [false, true] { // the file's booked rows are counted first
-            for (i, t) in incoming.enumerated() where t.isPending == pendingTurn {
-                let k = key(t.accountID, t.sameRowKey)
-                seen[k, default: 0] += 1
-                isNew[i] = seen[k]! > (pendingTurn ? any : booked)[k, default: 0]
+        var own: [String: [Slot]] = [:], other: [String: [Slot]] = [:]
+        for (i, t) in transactions.enumerated() {
+            own[key(t.accountID, t.sameRowKey), default: []].append(slot(i, t.sameRowKey))
+            // A row saved from a badly read file is also known as what that text meant.
+            let reread = StatementText.rereadings(t.text).map { text in
+                var copy = t; copy.text = text; return copy.sameRowKey
+            }
+            for k in reread + (extra[t.id] ?? []) + (worded[t.id] ?? []) where k != t.sameRowKey {
+                other[key(t.accountID, k), default: []].append(slot(i, k))
             }
         }
-        let new = incoming.indices.filter { isNew[$0] }.map { incoming[$0] }
+        var was: [String: [Slot]] = [:]
+        for (i, t) in transactions.enumerated() {
+            guard let k = t.wasPending, k != t.sameRowKey else { continue }
+            was[key(t.accountID, k), default: []].append(Slot(index: i, payment: "was"))
+        }
+        var taken: Set<Slot> = [], known = Array(repeating: false, count: incoming.count)
+        for pendingTurn in [false, true] { // the file's booked rows go first
+            // A row's own key comes before what another row is only remembered by.
+            for list in [own, other] + (pendingTurn ? [was] : []) {
+                for (n, t) in incoming.enumerated() where t.isPending == pendingTurn && !known[n] {
+                    guard let found = list[key(t.accountID, t.sameRowKey)]?.first(where: {
+                        !taken.contains($0) && !reserved.contains($0.index) && (pendingTurn || !transactions[$0.index].isPending)
+                    }) else { continue }
+                    taken.insert(found); known[n] = true
+                }
+            }
+        }
+        return (known, Set(taken.map(\.index)))
+    }
+
+    func plan(_ incoming: [Transaction]) -> MergePlan {
+        let known = alreadyHere(incoming).known
+        let new = incoming.indices.filter { !known[$0] }.map { incoming[$0] }
         let match = settlements(new)
         return MergePlan(added: new.indices.filter { match[$0] == nil }.map { new[$0] },
                          settled: match.sorted { $0.key < $1.key }.map { ($0.value, new[$0.key]) })

@@ -31,13 +31,16 @@ Nobody has yet tried the real Touch ID prompts or the app's unlock, key move and
 - **Locking drops the data and key and closes sheets** | code: `Store.lock` | Sheets closing not checked. Memory is not wiped.
 
 ## Network
-- **The main app has no network permission** | "the app itself cannot reach the network"; build: `check-entitlements.sh` | The bank helper does have it.
-- **The helper reaches only `api.enablebanking.com` over https** | "helper: the helper refuses example.com", "helper: http is refused", "helper: other and look-alike hosts are refused" | Enforced by its own code, not by macOS. No certificate pinning.
+- **The main app has no network permission** | "the app itself cannot reach the network"; build: `check-entitlements.sh` | The bank and price helpers do have it.
+- **The bank helper reaches only `api.enablebanking.com` over https** | "helper: the helper refuses example.com", "helper: http is refused", "helper: other and look-alike hosts are refused" | Enforced by its own code, not by macOS. No certificate pinning.
 - **No redirects, cache or cookies** | "helper: every redirect is refused", "helper: the session keeps no cache, cookies or passwords" | No connection to Enable Banking has been made.
 - **A bank approval is tied to one `state`** | "helper: a wrong or missing state is refused", "helper: a state works only once" | The real login page has not been used.
+- **The price helper reaches only `eodhd.com` over https, with no redirects, cache, cookies, files, Keychain item or logs** | self-test in `./check.sh Investments`; build: `check-app.sh`, `check-entitlements.sh` | Enforced by its own code, not by macOS. No live call has been made with a real key.
+- **It gets the EODHD key and one symbol or search text per request, never amounts, units, purchase dates or account names** | code: the request sent to EODHD; self-test in `./check.sh Investments` | EODHD learns which investments are looked up, and the owner's internet address.
+- **The EODHD key is kept only in the encrypted vault, and "Stop getting prices" deletes it from the vault and its backup** | self-test in `./check.sh Investments` | Older before-restore or damaged files may still hold it, encrypted.
 
 ## Platform
-- **App and helper are sandboxed with exactly the listed permissions** | build: `check-entitlements.sh` | The app can read and write files the owner picks.
+- **App and both helpers are sandboxed with exactly the listed permissions** | build: `check-entitlements.sh` | The app can read and write files the owner picks.
 - **"Hide from screen capture", off by default** | "privacy switches start off and the lock at 5 minutes"; code: `Windows` | Not checked on this macOS version, which may ignore it.
 - **"Cover amounts while in the background", off by default** | code: `Store.covered`, `Store.money` | Not checked.
 - **A copied recovery key is marked secret, stays on this Mac and is cleared after 60 seconds** | "a copied key is marked as a secret and cleared", "something copied later is left alone"; code: `.currentHostOnly` | Timer and Universal Clipboard not checked. A clipboard tool may ignore the mark.
@@ -56,7 +59,7 @@ Nobody has yet tried the real Touch ID prompts or the app's unlock, key move and
 - **No checks for debuggers or a changed system** | code | Malware running as the owner can still watch the screen or trick him.
 
 ## Privacy
-- **No analytics, crash reporting, accounts or server** | build: `check-app.sh`; "the app itself cannot reach the network" | With the bank link, Enable Banking handles the transactions (`BANK-LINK.md`).
+- **No analytics, crash reporting, accounts or server** | build: `check-app.sh`; "the app itself cannot reach the network" | With the bank link, Enable Banking handles the transactions. With prices, EODHD sees which investments you look up and your internet address.
 - **Writes nothing to logs, Spotlight or notifications** | code: search of `Sources` | What a macOS crash report would hold is not checked.
 - **Long account and card numbers are masked; an IBAN never leaves the helper** | "long numbers are hidden", "helper: account and card numbers are masked", "helper: no reply holds an IBAN or account number" | Names of other people stay in the transaction text.
 - **The recovery key is typed into a secure field** | code: `LockView`, `RestoreSheet` | The last 8 characters, typed to confirm, go into a plain field.

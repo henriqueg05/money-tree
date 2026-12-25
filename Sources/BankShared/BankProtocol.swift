@@ -3,34 +3,107 @@ import Foundation
 // What the app and the bank helper say to each other. Money is whole cents in Int.
 
 public enum BankNames {
-    /// The XPC service name, and the helper's Keychain service.
+    /// The XPC service name, and the Keychain service of the item the helper used to keep.
     public static let service = "pt.henrique.moneytree.bank"
     public static let redirect = "https://localhost/moneytree"
 }
 
-/// Every reply is a JSON `BankReply` holding the type named above the method.
+/// Printing, interpolating or dumping one of these shows only "hidden".
+public protocol HiddenWhenPrinted: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {}
+
+public extension HiddenWhenPrinted {
+    var description: String { "hidden" }
+    var debugDescription: String { "hidden" }
+    var customMirror: Mirror { Mirror(self, children: [Mirror.Child]()) }
+}
+
+public struct StoredAccount: Codable, Equatable, Sendable, HiddenWhenPrinted {
+    public var uid: String
+    public var hash: String
+    public var name: String
+    public var ibanTail: String
+    /// When each update of the last 24 hours started.
+    public var updates: [Date] = []
+    public init(uid: String, hash: String, name: String, ibanTail: String, updates: [Date] = []) {
+        self.uid = uid; self.hash = hash; self.name = name; self.ibanTail = ibanTail; self.updates = updates
+    }
+
+    public func recent(_ now: Date) -> [Date] { updates.filter { $0 > now.addingTimeInterval(-86_400) }.sorted() }
+
+    public func info(_ now: Date) -> BankAccountInfo {
+        BankAccountInfo(key: hash, name: name, ibanTail: ibanTail, updatesToday: recent(now).count)
+    }
+}
+
+/// Everything secret about the bank link. The app keeps it in the vault and sends it with each request.
+public struct BankRecord: Codable, Equatable, Sendable, HiddenWhenPrinted {
+    public static let dailyUpdates = 4
+
+    public var appID: String
+    /// PKCS#1.
+    public var key: Data
+    public var sessionID: String?
+    public var accounts: [StoredAccount] = []
+    public var validUntil: Date?
+    public var waitUntil: Date?
+    public var pendingState: String?
+    public var pendingValidUntil: Date?
+    public init(appID: String, key: Data) { self.appID = appID; self.key = key }
+
+    /// Counts an update about to be asked for, so that it counts even when no reply comes back.
+    public mutating func countAttempt(_ time: Date) {
+        if let waitUntil, waitUntil > time { return }
+        for i in accounts.indices {
+            let recent = accounts[i].recent(time)
+            if recent.count < Self.dailyUpdates { accounts[i].updates = recent + [time] }
+        }
+    }
+}
+
+/// The vault's section for the bank link.
+public struct BankSecrets: Codable, Equatable, Sendable, HiddenWhenPrinted {
+    public static let section = "bankSecrets"
+
+    public var record: BankRecord?
+    /// The helper's old Keychain item is deleted, or there never was one.
+    public var oldGone: Bool
+    public init(record: BankRecord?, oldGone: Bool) { self.record = record; self.oldGone = oldGone }
+}
+
+/// Every reply is a JSON `BankReply` holding the type named above the method. `record` is a JSON
+/// `BankRecord`. The helper keeps nothing between requests.
 @objc public protocol BankHelperProtocol {
     /// BankStatus
-    func status(reply: @escaping (Data) -> Void)
+    func status(record: Data?, reply: @escaping (Data) -> Void)
     /// BankStatus
-    func setUp(applicationID: String, pem: Data, reply: @escaping (Data) -> Void)
+    func setUp(applicationID: String, pem: Data, record: Data?, reply: @escaping (Data) -> Void)
     /// BankAuthorization
-    func beginAuthorization(reply: @escaping (Data) -> Void)
+    func beginAuthorization(record: Data?, reply: @escaping (Data) -> Void)
     /// BankStatus
-    func finishAuthorization(pastedAddress: String, reply: @escaping (Data) -> Void)
-    /// BankFetch
-    func fetch(longest: Bool, reply: @escaping (Data) -> Void)
-    /// BankDisconnection
-    func disconnect(reply: @escaping (Data) -> Void)
+    func finishAuthorization(pastedAddress: String, record: Data?, reply: @escaping (Data) -> Void)
+    /// BankFetch. `attempt` is the time the app already counted in the record.
+    func fetch(longest: Bool, attempt: Date, record: Data?, reply: @escaping (Data) -> Void)
+    /// BankDisconnection. Ends the record's session at the bank.
+    func disconnect(record: Data?, reply: @escaping (Data) -> Void)
+    /// Bool: whether there is an old Keychain item. Its record comes back in the reply.
+    func oldItem(reply: @escaping (Data) -> Void)
+    /// Bool: the old Keychain item is gone.
+    func removeOldItem(reply: @escaping (Data) -> Void)
     /// [BankCheckLine]
     func selfCheck(reply: @escaping (Data) -> Void)
 }
 
-/// One of the two is set.
+/// One of `value` and `failure` is set.
 public struct BankReply<T: Codable>: Codable {
     public var value: T?
     public var failure: BankFailure?
-    public init(value: T? = nil, failure: BankFailure? = nil) { self.value = value; self.failure = failure }
+    /// The record as it is now, only when the request changed it. Also set with a failure.
+    public var record: BankRecord?
+    /// A session that was replaced. It is ended only once `record` is saved.
+    public var retired: BankRecord?
+    public init(value: T? = nil, failure: BankFailure? = nil, record: BankRecord? = nil, retired: BankRecord? = nil) {
+        self.value = value; self.failure = failure; self.record = record; self.retired = retired
+    }
 }
 extension BankReply: Equatable where T: Equatable {}
 extension BankReply: Sendable where T: Sendable {}
@@ -98,10 +171,15 @@ public struct BankAccountData: Codable, Equatable, Sendable {
     public var rows: [BankRow]
     public var skipped: Int
     public var failure: BankFailure?
+    /// Rows left out because they are in another currency. Not part of `skipped`.
+    public var foreign: Int?
+    /// True when a balance was left out for the same reason.
+    public var foreignBalance: Bool?
     public init(account: BankAccountInfo, bookedCents: Int? = nil, availableCents: Int? = nil, rows: [BankRow] = [],
-                skipped: Int = 0, failure: BankFailure? = nil) {
+                skipped: Int = 0, failure: BankFailure? = nil, foreign: Int? = nil, foreignBalance: Bool? = nil) {
         self.account = account; self.bookedCents = bookedCents; self.availableCents = availableCents
         self.rows = rows; self.skipped = skipped; self.failure = failure
+        self.foreign = foreign; self.foreignBalance = foreignBalance
     }
 }
 

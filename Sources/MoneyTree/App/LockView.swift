@@ -30,13 +30,17 @@ struct LockView: View {
                 Button("Restore from a copy") { restoring = true }.buttonStyle(.link)
             } else {
                 Text("Your numbers stay on this Mac.").quiet()
-                Button("Unlock") { store.unlock() }.buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+                Button { store.unlock() } label: {
+                    Text("Unlock").font(.headline).foregroundStyle(Theme.leaf)
+                        .padding(.horizontal, 28).padding(.vertical, 8).contentShape(Capsule())
+                }
+                .buttonStyle(.plain).floating(in: Capsule()).keyboardShortcut(.defaultAction)
                 Button("Look around with demo data") { store.openDemo() }.buttonStyle(.link)
                 if store.canRestoreOnEmpty { Button("Restore from a copy") { restoring = true }.buttonStyle(.link) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.paper)
+        .background { CanopyLight().ignoresSafeArea() }
         .onChange(of: store.phase) { recovery = "" }
         .onChange(of: store.lockCount) { recovery = ""; restoring = false }
         .sheet(isPresented: $restoring) { RestoreSheet() }

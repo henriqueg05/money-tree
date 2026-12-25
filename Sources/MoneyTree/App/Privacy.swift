@@ -57,6 +57,8 @@ struct LidWatch {
         for w in NSApp?.windows ?? [] { w.sharingType = hidden ? .none : .readOnly }
     }
 
+    static var hasSheet: Bool { NSApp?.windows.contains { $0.attachedSheet != nil } ?? false }
+
     /// Ends every sheet and panel, the deepest first.
     static func closeSheets() {
         func close(_ window: NSWindow) {

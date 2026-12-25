@@ -3,8 +3,9 @@ import SwiftUI
 struct SecurityFeature: Feature {
     let name = "Security", title = "Security", icon = "lock.shield"
     let group = FeatureGroup.settings
-    let shortcut: KeyEquivalent? = "0"
-    func view(go: @escaping (String) -> Void) -> AnyView { AnyView(SecurityScreen()) }
+    /// A section of Settings.
+    let isHidden = true
+    var settingsSection: SettingsSection? { SettingsSection(title: "Security and data", shortcut: "0") { AnyView(SecurityScreen()) } }
     func overviewNotice(go: @escaping (String) -> Void) -> AnyView? { AnyView(CopyNotice { go(name) }) }
     func checks(in dir: URL, _ check: (String, Bool) -> Void) {
         keyChecks(in: dir.appendingPathComponent("keys"), check)

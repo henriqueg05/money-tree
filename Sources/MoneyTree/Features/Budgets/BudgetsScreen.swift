@@ -16,17 +16,18 @@ struct BudgetsScreen: View {
                     let used = spent[c.id] ?? 0, limit = c.budgetCents ?? 0
                     let f = limit > 0 ? Double(used) / Double(limit) : 1
                     Button { editing = c } label: {
-                        VStack(spacing: 7) {
+                        VStack(spacing: 8) {
                             HStack {
                                 Label(c.name, systemImage: c.symbol)
                                 Spacer()
                                 Text(used <= limit ? "\(store.money(limit - used)) left" : "\(store.money(used - limit)) over")
                                     .foregroundStyle(used <= limit ? Theme.soft : Theme.clay)
-                                Text("\(store.money(used)) of \(store.money(limit))").monospacedDigit().frame(width: 190, alignment: .trailing)
+                                    .monospacedDigit().frame(minWidth: 110, alignment: .trailing)
+                                Text("\(store.money(used)) of \(store.money(limit))").monospacedDigit().frame(minWidth: 190, alignment: .trailing)
                             }
                             ProgressLine(fraction: f, color: f > 1 ? Theme.clay : Theme.leaf)
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).padding(.vertical, 5)
+                    }.buttonStyle(.plain).padding(.vertical, 4)
                 }
             }
             let free = store.data.categories.filter { $0.budgetCents == nil && $0.role != .income }

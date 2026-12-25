@@ -7,6 +7,47 @@ func categoriesChecks(_ check: (String, Bool) -> Void) {
     check("longest rule wins", d.category(for: "UBER EATS PORTO") == categoryID("Eating out", d))
     matchingChecks(check)
     editingChecks(check)
+    resultChecks(check)
+}
+
+private func resultChecks(_ check: (String, Bool) -> Void) {
+    let d = VaultData.starter()
+    let casino = categoryID("Casino", d)!, groceries = categoryID("Groceries", d)!, incomeID = categoryID("Income", d)!
+    let account = Account(name: "A", kind: .current), day = Statement.date("05-12-2026")!
+    check("Casino counts as one result by default, Groceries does not", d.countsAsOneResult(casino) && !d.countsAsOneResult(groceries))
+
+    var e = d
+    e.accounts = [account]
+    func row(_ cents: Int, _ category: UUID) -> Transaction {
+        Transaction(accountID: account.id, date: day, text: "LINHA INVENTADA", cents: cents, categoryID: category)
+    }
+    e.transactions = [row(-100, casino), row(80, casino), row(-30, groceries), row(1_000, incomeID)]
+    check("one result counts only its net", e.sides(day).spent == 50 && e.sides(day).income == 1_000
+          && e.spent(day) == 50 && e.income(day) == 1_000)
+    e.transactions = [row(-10, casino), row(50, casino)]
+    check("a net in counts as money in", e.sides(day).income == 40 && e.sides(day).spent == 0)
+
+    e.transactions = [row(-100, casino), row(80, casino), row(-30, groceries), row(1_000, incomeID)]
+    e.setCountsAsOneResult(false, for: casino)
+    check("switching it off gives back the gross sums", e.sides(day).spent == 130 && e.sides(day).income == 1_080)
+    e.setCountsAsOneResult(true, for: casino)
+
+    var renamed = VaultData.starter()
+    let renamedCasino = categoryID("Casino", renamed)!
+    renamed.updateCategory(renamedCasino, name: "Gambling", symbol: "dice", tax: nil)
+    check("renaming keeps the choice", renamed.countsAsOneResult(renamedCasino))
+
+    var moved = VaultData.starter()
+    let movedCasino = categoryID("Casino", moved)!, movedGroceries = categoryID("Groceries", moved)!
+    moved.setCountsAsOneResult(true, for: movedGroceries)
+    moved.setCountsAsOneResult(false, for: movedCasino)
+    let back = try? JSONDecoder().decode(VaultData.self, from: JSONEncoder().encode(moved))
+    check("the choice survives saving and opening", back?.countsAsOneResult(movedGroceries) == true && back?.countsAsOneResult(movedCasino) == false)
+
+    var transfer = row(-500, casino)
+    transfer.isTransfer = true
+    e.transactions = [transfer]
+    check("a transfer does not count", e.sides(day).spent == 0 && e.sides(day).income == 0 && e.oneResults(day)[casino] == nil)
 }
 
 private func matchingChecks(_ check: (String, Bool) -> Void) {

@@ -1,17 +1,33 @@
 import MoneyCore
 import MoneyUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 // Checking an account against a statement. Looking changes nothing; every change is asked for.
 
 private func day(_ d: Date) -> String { d.formatted(.dateTime.day().month().year()) }
 
-/// The statement in the picked file, or nil when it is not one.
-func readStatement(_ picked: Result<URL, Error>) -> Statement? {
-    guard case .success(let url) = picked else { return nil }
+/// The names a statement may have. What is in the file decides how it is read.
+let statementTypes: [UTType] = [.commaSeparatedText, .plainText, .tabSeparatedText, .html]
+    + ["xls", "xlsx"].compactMap { UTType(filenameExtension: $0) }
+
+/// Why a file gave no statement, in words for the person.
+struct StatementFailure: Error {
+    let message: String
+    static let excel = StatementFailure(message:
+        "This is an Excel file. Open it in Numbers, Excel or LibreOffice and save it as CSV, then choose that file.")
+    static let noTable = StatementFailure(message:
+        "No table with a date and an amount was found in that file. Check that it is a file of movements.")
+}
+
+/// The statement in the picked file, or why there is none.
+func readStatement(_ picked: Result<URL, Error>) -> Result<Statement, StatementFailure> {
+    guard case .success(let url) = picked else { return .failure(.noTable) }
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    return (try? Data(contentsOf: url)).flatMap { Statement($0) }
+    guard let data = try? Data(contentsOf: url) else { return .failure(.noTable) }
+    if Statement.isExcel(data) { return .failure(.excel) }
+    return Statement(data).map { .success($0) } ?? .failure(.noTable)
 }
 
 /// The one line that says how the app and the statement compare.
@@ -128,10 +144,10 @@ struct CheckSheet: View {
                     .padding(.trailing, 10)
                 }
             } else {
-                Text("Compare an account with a CSV from the bank. Nothing is added by checking.")
+                Text("Compare an account with a statement from the bank. Nothing is added by checking.")
                     .quiet().fixedSize(horizontal: false, vertical: true)
                 Picker("Account", selection: $account) { ForEach(store.data.accounts) { Text($0.name).tag(UUID?.some($0.id)) } }
-                if let error { Text(error).foregroundStyle(Theme.clay) }
+                if let error { Text(error).foregroundStyle(Theme.clay).fixedSize(horizontal: false, vertical: true) }
             }
             HStack {
                 if statement != nil && !fromBank { Button("Choose another file") { picking = true } }
@@ -147,12 +163,14 @@ struct CheckSheet: View {
         .padding(22).frame(width: 720).frame(height: statement == nil ? nil : height)
         .background(Theme.paper)
         .onAppear { if account == nil { account = store.data.accounts.first?.id } }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.commaSeparatedText, .plainText, .tabSeparatedText]) { r in
+        .fileImporter(isPresented: $picking, allowedContentTypes: statementTypes) { r in
             guard case .success = r else { return }
-            if let s = readStatement(r) { statement = s; error = nil }
-            else { statement = nil; error = "No table with a date and an amount was found in that file. Check that it is a CSV of movements." }
+            switch readStatement(r) {
+            case .success(let s): statement = s; error = nil
+            case .failure(let f): statement = nil; error = f.message
+            }
         }
-        .confirmDelete("Delete this transaction? This cannot be undone.", item: $deleting,
+        .confirmDelete("Delete this transaction?", item: $deleting,
                        message: { Text(warning($0, check)) }) { t in
             store.change { $0.deleteExtra(t.id) }
         }
@@ -203,6 +221,13 @@ struct CheckSheet: View {
             }
         }
 
+        if !c.replaced.isEmpty {
+            heading("Replaced by the bank?")
+            quiet("The \(fromBank ? "bank" : "file") has one payment where the app has a payment and a return. "
+                  + "Swapping them does not change today's balance.")
+            ForEach(c.replaced) { swap($0) }
+        }
+
         if !c.missing.isEmpty {
             heading("\(fromBank ? "At the bank" : "In the file"), missing in the app (\(c.missing.count))")
             ForEach(c.missing) { m in
@@ -247,6 +272,19 @@ struct CheckSheet: View {
     }
 
     private func spoken(_ t: Transaction) -> String { "\(t.text), \(store.money(t.cents, sign: true)), \(day(t.date))" }
+
+    private func swap(_ r: Replacement) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            line(r.charge) { EmptyView() }
+            line(r.refund) { EmptyView() }
+            quiet("\(fromBank ? "At the bank" : "In the file") instead:")
+            line(r.row) {
+                Button("Swap") { store.change { $0.replace(r) } }
+                    .accessibilityLabel("Swap \(spoken(r.charge)) and \(spoken(r.refund)) for \(spoken(r.row))")
+            }
+        }
+        .padding(.bottom, 6)
+    }
 
     private func add(_ row: Statement.Row, _ note: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {

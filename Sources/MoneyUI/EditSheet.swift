@@ -12,13 +12,13 @@ public struct EditSheet<Content: View>: View {
     }
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(title).font(.title2.weight(.semibold)).padding([.horizontal, .top], 20)
+            Text(title).font(.title2.weight(.semibold)).padding([.horizontal, .top], 18)
             Form { content }.formStyle(.grouped).scrollContentBackground(.hidden)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") { save(); dismiss() }.keyboardShortcut(.defaultAction).disabled(!ok)
-            }.padding(20)
+            }.padding(18)
         }
         .frame(width: 460)
     }

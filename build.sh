@@ -20,6 +20,9 @@ iconutil -c icns "$OUT/icon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 
 sign_app "$APP"
 XPC="$APP/Contents/XPCServices/pt.henrique.moneytree.bank.xpc"
+MARKET="$APP/Contents/XPCServices/pt.henrique.moneytree.market.xpc"
+bash Support/check-entitlements.sh "$MARKET" com.apple.security.app-sandbox com.apple.security.network.client
+codesign --verify --strict "$MARKET"
 bash Support/check-entitlements.sh "$APP" com.apple.security.app-sandbox com.apple.security.files.user-selected.read-write
 bash Support/check-entitlements.sh "$XPC" com.apple.security.app-sandbox com.apple.security.network.client
 codesign --verify --strict "$XPC"

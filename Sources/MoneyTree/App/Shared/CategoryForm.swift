@@ -10,6 +10,7 @@ struct CategoryForm: View {
     @State private var name: String
     @State private var symbol: String
     @State private var tax: TaxSector?
+    @State private var oneResult = false
 
     private static let symbols = ["cart", "fork.knife", "tram", "car", "house", "bolt", "cross.case", "graduationcap", "repeat", "bag",
                                   "ticket", "dice", "person.2", "banknote", "building.columns", "arrow.down.circle", "square.grid.2x2",
@@ -46,11 +47,22 @@ struct CategoryForm: View {
                 Text("None").tag(TaxSector?.none)
                 ForEach(TaxSector.allCases) { Text($0.rawValue).tag(TaxSector?.some($0)) }
             }
+            Toggle("Count as one result", isOn: $oneResult)
+            Text("Money in and out of it counts only as the month's net.").quiet()
         } save: {
             store.change { d in
-                if let c = existing { d.updateCategory(c.id, name: name, symbol: symbol, tax: tax) }
-                else if let id = d.addCategory(name: name, symbol: symbol, tax: tax), let row { d.assign([row.id], to: id, always: true) }
+                if let c = existing {
+                    let was = d.countsAsOneResult(c.id)
+                    d.updateCategory(c.id, name: name, symbol: symbol, tax: tax)
+                    if oneResult != was { d.setCountsAsOneResult(oneResult, for: c.id) }
+                } else if let id = d.addCategory(name: name, symbol: symbol, tax: tax) {
+                    if oneResult { d.setCountsAsOneResult(true, for: id) }
+                    if let row { d.assign([row.id], to: id, always: true) }
+                }
             }
+        }
+        .onAppear {
+            if let c = existing { oneResult = store.data.countsAsOneResult(c.id) }
         }
     }
 }

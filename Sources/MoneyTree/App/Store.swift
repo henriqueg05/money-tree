@@ -72,7 +72,24 @@ final class Store: ObservableObject {
     /// Set after disconnecting: whether the consent was ended at the bank too.
     @Published var disconnected: Bool?
 
+    // Live prices. Set only here and in InvestmentsModel.swift; locking drops it.
+    /// The refresh that is running, if one is.
+    @Published var priceRun: UUID?
+    @Published var priceMessage: String?
+    var priceCancel: (() -> Void)?
+    /// Changes when a key is tried or deleted, so that an earlier try saves nothing.
+    var priceKeyTry = 0
+    /// When the last refresh was started.
+    var lastPriceRun: Date?
+    let market: PriceLinking
+
     let bank: BankLinking
+    /// Cancels the request the bank helper is working on.
+    var bankCancel: (() -> Void)?
+    /// Read from the helper's old Keychain item and not yet saved in the vault.
+    var bankOldRecord: BankRecord?
+    /// For the checks.
+    var bankHook: ((BankMoveStep) -> Void)?
     /// Changes on every lock and unlock, so that a late reply from the bank is dropped.
     private(set) var session = 0
     private var lastAutomatic: Date?
@@ -84,6 +101,8 @@ final class Store: ObservableObject {
     /// one under the old key, after the key was changed, would destroy the data.
     private var vault: Vault { flush(); return disk }
     private var key: SymmetricKey?
+    /// The last changes, for undo. Never written to the disk.
+    private var history = UndoHistory()
     /// Shown to the owner and not used for anything until he confirms it.
     private var newKey: SymmetricKey?
     /// The owner's approval from unlocking, so that the chip does not ask again. Dropped on locking.
@@ -93,8 +112,10 @@ final class Store: ObservableObject {
     static let bundleID = "pt.henrique.moneytree"
 
     /// Snapshots give a vault of their own, so that drawing never looks at the owner's files or Keychain.
-    init(bank: BankLinking = BankClient(), defaults: UserDefaults = .standard, vault given: Vault? = nil) {
+    init(bank: BankLinking = BankClient(), defaults: UserDefaults = .standard, vault given: Vault? = nil,
+         market: PriceLinking = PriceClient()) {
         self.bank = bank
+        self.market = market
         settings = PrivacySettings(defaults: defaults)
         _lockMinutes = Published(initialValue: settings.lockMinutes)
         _hideFromCapture = Published(initialValue: settings.hideFromCapture)
@@ -124,6 +145,7 @@ final class Store: ObservableObject {
                 self?.lockIfIdle() // a timer can be late while the app naps
                 self?.idleSince = nil
                 self?.covered = false
+                self?.refreshPricesIfDue()
             }
         }
         center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -337,6 +359,7 @@ final class Store: ObservableObject {
         guard phase == .open, !isDemo, let key else { return nil }
         var dated = data
         dated.lastCopy = .now
+        dated.sections.remove(PriceKey.section) // the price key never leaves in a copy
         do { return try vault.copyData(dated, key) }
         catch { problem = "The copy was not made. \(error.localizedDescription)"; return nil }
     }
@@ -356,6 +379,10 @@ final class Store: ObservableObject {
     func restoreCopy(_ copy: VaultData, key copyKey: SymmetricKey, done: @escaping @MainActor (String?) -> Void) {
         var restored = copy
         _ = restored.upgrade()
+        // The bank connection never comes out of a copy. What this vault has now stays.
+        restored.sections.take(BankSecrets.section, from: data.sections)
+        restored.sections.take(PriceKey.section, from: data.sections)
+        restored.keepPriceCalls(from: data)
         if phase == .open, !isDemo, let key {
             do {
                 try vault.replace(with: restored, key, context: context)
@@ -406,8 +433,19 @@ final class Store: ObservableObject {
 
     // MARK: Changes
 
-    func change(_ edit: (inout VaultData) -> Void) {
+    func change(by kind: ChangeKind = .owner, _ edit: (inout VaultData) -> Void) {
+        // Before the change, so that a label it adds is known to be newer than "Not regular".
+        var noted = data
+        if noted.noteUnlabelledIgnores() { data = noted }
+        let before = data
         edit(&data)
+        history.record(before: before, after: data, by: kind)
+        save()
+    }
+
+    /// Takes back the last change to transactions or labels.
+    func undo() {
+        guard phase == .open, !history.isEmpty, history.undo(&data) else { return }
         save()
     }
 
@@ -428,21 +466,84 @@ final class Store: ObservableObject {
     /// Returns once every change made so far has been written, or has failed.
     func flush() { saves.sync {} }
 
+    // MARK: Prices
+
+    /// A change for live prices: written to the disk before it counts, and never a step for undo.
+    /// False, with nothing changed, when `edit` refuses or the file could not be written.
+    func keepPrices(_ edit: (inout VaultData) throws -> Bool) -> Bool {
+        guard phase == .open, !isDemo, let key else { return false }
+        var next = data
+        do {
+            guard try edit(&next) else { return false }
+            try vault.save(next, key)
+        } catch {
+            problem = "Your last change was not saved. \(error.localizedDescription)"
+            return false
+        }
+        data = next
+        return true
+    }
+
+    func forgetPrices() {
+        priceCancel?(); priceCancel = nil
+        priceRun = nil; priceMessage = nil
+    }
+
     // MARK: Bank link
 
+    /// Called wherever the data is replaced or dropped, so the undo history goes here too.
     func forgetBank() {
+        history = UndoHistory()
         session += 1
+        forgetPrices()
+        bankCancel?(); bankCancel = nil
+        bankOldRecord = nil
         bankStatus = nil; bankTest = nil; bankRows = [:]; bankNotes = [:]; bankProblem = nil
         gonePending = []; bankGap = false; disconnected = nil
     }
 
-    /// After unlocking: reads what the helper holds, and updates when the last one is old.
+    /// The bank link's secrets as the vault holds them. Nil when there is no such section.
+    func bankSecrets() throws -> BankSecrets? {
+        try data.sections.value(BankSecrets.self, for: BankSecrets.section)
+    }
+
+    /// Returns true only once the secrets are on the disk. When they are not, nothing is changed.
+    /// A stored section that cannot be read is left alone unless `replacing`.
+    func keepBankSecrets(_ secrets: BankSecrets, replacing: Bool = false) -> Bool {
+        guard phase == .open, !isDemo, let key else { return false }
+        var next = data
+        if replacing, (try? bankSecrets()) == nil { next.sections.remove(BankSecrets.section) }
+        do {
+            try next.sections.set(secrets, for: BankSecrets.section)
+            bankHook?(.saving)
+            try vault.save(next, key)
+        } catch {
+            problem = "The bank link was not saved. \(error.localizedDescription)"
+            return false
+        }
+        data = next
+        bankOldRecord = nil
+        return true
+    }
+
+    /// Read back from the file, or from its backup.
+    func bankSecretsOnDisk(backup: Bool) -> BankSecrets? {
+        guard let key else { return nil }
+        let file = backup ? Vault(url: vault.backupURL, service: disk.service) : vault
+        guard let saved = try? file.load(key) else { return nil }
+        return (try? saved.sections.value(BankSecrets.self, for: BankSecrets.section)) ?? nil
+    }
+
+    /// After unlocking: settles the bank secrets, reads the state, and updates when the last one is old.
     private func opened() {
         forgetBank()
         settleKey()
-        guard let state = data.bank else { return }
+        refreshPricesIfDue()
         let started = session
         Task {
+            guard session == started else { return }
+            await settleBankSecrets()
+            guard session == started, let state = data.bank else { return }
             await refreshBankStatus()
             guard session == started, BankRules.updateIsDue(last: state.lastUpdate),
                   BankRules.consent(ends: state.consentEnds) != .ended,
@@ -496,14 +597,14 @@ enum Demo {
             add(bank, m, 18, "COMPRA LIDL", -2_780 - w * 75)
             add(bank, m, 20, "FNAC NORTESHOPPING", -1_299 - w * 210)
             add(bank, m, 21, "CINEMA NOS ALAMEDA", -760 - w * 40)
-            if m % 3 == 0 { add(bank, m, 9, "PROPINA FACULDADE", -6_970) }
+            if m % 3 == 1 { add(bank, m, 9, "PROPINA FACULDADE", -6_970) }
         }
         // No rule knows these, so the screens show a row waiting for a category.
         add(bank, 0, 1, "COMPRA LOJA INVENTADA", -1_275)
         add(bank, 1, 14, "COMPRA LOJA INVENTADA", -890)
         d.merge(list)
         // Appended, not merged: two rows the bank has not booked, one recent and one waiting too long.
-        for (ago, text, cents) in [(2, "COMPRA CONTINENTE", -2_190), (16, "COMPRA HOTEL INVENTADO", -6_000)] {
+        for (ago, text, cents) in [(2, "COMPRA CONTINENTE", -990), (16, "COMPRA HOTEL INVENTADO", -6_000)] {
             d.transactions.append(Transaction(accountID: bank.id, date: cal.date(byAdding: .day, value: -ago, to: now)!,
                                               text: text, cents: cents, categoryID: d.category(for: text), pending: true))
         }
@@ -514,9 +615,41 @@ enum Demo {
                    Goal(name: "New laptop", targetCents: 140_000, savedCents: 38_500, due: ahead(14)),
                    Goal(name: "Emergency fund", targetCents: 200_000, savedCents: 200_000, due: ahead(1)),
                    Goal(name: "Driving licence", targetCents: 80_000, savedCents: 12_000, due: ahead(11))]
-        d.holdings = [Holding(name: "World index fund", quantity: 9.4, costCents: 98_000, valueCents: 112_640),
-                      Holding(name: "Certificados de Aforro", quantity: 500, costCents: 50_000, valueCents: 51_180),
-                      Holding(name: "PPR", quantity: 31.2, costCents: 40_000, valueCents: 39_120)]
+        addInvestments(&d, now: now)
+        d.savePlanIncome(PlanIncome(name: "Allowance", kind: .allowance, cents: 120_000, day: 1))
         return d
+    }
+
+    /// A year of invented prices and purchases: a fund, a crypto, a PPR with typed prices, and a fund to compare with.
+    private static func addInvestments(_ d: inout VaultData, now: Date) {
+        let today = CalendarDay(now)
+        /// A smooth invented path from about `start`, `days` before today.
+        func price(_ days: Int, start: Double, growth: Double, swing: Double) -> Decimal {
+            let t = Double(400 - days)
+            let value = start * (1 + growth * t / 365 + swing * sin(t / 19) + swing / 2 * sin(t / 5))
+            return Decimal(Int((value * 100).rounded())) / 100
+        }
+        func closes(start: Double, growth: Double, swing: Double) -> PriceReply {
+            .closes((0...400).reversed().map { DayClose(day: today.adding(-$0), close: price($0, start: start, growth: growth, swing: swing)) })
+        }
+        guard let fund = d.addHolding(name: "World index fund", symbol: "WRLD.XETRA", exchange: "XETRA", currency: "EUR", now: now),
+              let coin = d.addHolding(name: "Bitcoin", symbol: "BTC-EUR.CC", exchange: "CC", currency: "EUR", now: now),
+              let ppr = d.addHolding(name: "PPR", now: now) else { return }
+        d.applyPrices(closes(start: 100, growth: 0.11, swing: 0.025), for: "WRLD.XETRA", now: now)
+        d.applyPrices(closes(start: 62_000, growth: 0.05, swing: 0.09), for: "BTC-EUR.CC", now: now)
+        d.applyPrices(closes(start: 48, growth: 0.04, swing: 0.02), for: "INDX.XETRA", now: now)
+        for month in (1...11).reversed() {
+            d.addPurchase(fund, day: today.monthsBefore(month), euroCents: 10_000, now: now)
+        }
+        for month in [9, 4] { d.addPurchase(coin, day: today.monthsBefore(month), euroCents: 7_500, now: now) }
+        for month in (0...11).reversed() {
+            let day = today.monthsBefore(month)
+            d.typePrice(Decimal(1_250 - month * 6) / 100, of: ppr, day: day, now: now)
+            if month == 11 || month == 5 {
+                d.addPurchase(ppr, day: day, euroCents: 20_000, units: month == 11 ? Decimal(string: "16.9") : Decimal(string: "16.4"), now: now)
+            }
+        }
+        d.addDividend(fund, day: today.monthsBefore(2), euroCents: 640, now: now)
+        d.setCompareFund("INDX.XETRA", currency: "EUR")
     }
 }

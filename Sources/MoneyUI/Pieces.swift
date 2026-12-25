@@ -7,11 +7,22 @@ public extension View {
     func quiet() -> some View { foregroundStyle(Theme.soft) }
 }
 
+private struct BarRoomKey: EnvironmentKey { static let defaultValue: CGFloat = 0 }
+
+public extension EnvironmentValues {
+    /// How much room a floating bar takes at the bottom of what scrolls. Nothing where there is none.
+    var barRoom: CGFloat {
+        get { self[BarRoomKey.self] }
+        set { self[BarRoomKey.self] = newValue }
+    }
+}
+
 /// A screen: its title, its buttons, and what scrolls below.
 public struct Page<Content: View, Actions: View>: View {
     let title: String
     let actions: Actions
     let content: Content
+    @Environment(\.barRoom) private var barRoom
     public init(title: String, @ViewBuilder actions: () -> Actions, @ViewBuilder content: () -> Content) {
         self.title = title; self.actions = actions(); self.content = content()
     }
@@ -26,16 +37,17 @@ public struct Page<Content: View, Actions: View>: View {
                 content
             }
             .padding(Theme.pageInset)
+            .padding(.bottom, barRoom)
             .frame(maxWidth: 1080)
             .frame(maxWidth: .infinity)
         }
-        .background(Theme.paper)
     }
 }
 
 public struct Card<Content: View>: View {
     let title: String?
     let content: Content
+    @Environment(\.colorScheme) private var scheme
     public init(title: String? = nil, @ViewBuilder content: () -> Content) {
         self.title = title; self.content = content()
     }
@@ -48,6 +60,14 @@ public struct Card<Content: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
         .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius).stroke(Theme.line))
+        .overlay {
+            // Light catching the top edge, in the dark only.
+            if scheme == .dark {
+                RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(Theme.highlight)
+                    .mask(alignment: .top) { Rectangle().frame(height: Theme.cardRadius / 2) }
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 
@@ -68,7 +88,7 @@ public struct ListRow<Trailing: View>: View {
     }
     private var row: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.body.weight(.medium))
                 Text(detail).quiet()
             }
@@ -83,7 +103,7 @@ public struct EmptyState: View {
     let title: String, text: String
     public init(title: String, text: String) { self.title = title; self.text = text }
     public var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.headline)
             Text(text).quiet()
         }

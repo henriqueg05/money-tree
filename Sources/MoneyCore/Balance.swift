@@ -3,8 +3,9 @@ import Foundation
 // The starting balance: worked out from today's balance, and kept right when older history arrives.
 
 /// What an import did. Settled rows replaced pending ones, so they are not counted as added.
+/// Replaced rows took the place of two, and held ones wait for an answer: neither counts as added.
 public struct Merged {
-    public var added = 0, settled = 0
+    public var added = 0, settled = 0, replaced = 0, held = 0
     public init() {}
 }
 
@@ -23,13 +24,36 @@ public extension VaultData {
 
     /// Merges. With `keepingTodaysBalance`, the older rows are taken out of the starting balance,
     /// which already contained them. Newer rows always change the balance.
+    /// A row that may replace two here is not added until `answers` says, by the id of the charge.
+    /// One that may be a row already here waits for `same`, by the id of that row.
     @discardableResult
-    mutating func merge(_ incoming: [Transaction], into account: UUID, keepingTodaysBalance: Bool) -> Merged {
-        let p = plan(incoming)
+    mutating func merge(_ incoming: [Transaction], into account: UUID, keepingTodaysBalance: Bool,
+                        answers: [UUID: ReplacementAnswer] = [:], same: [UUID: SameAnswer] = [:]) -> Merged {
+        var p = plan(incoming)
+        var done = Merged()
+        var swaps: [Replacement] = [], joins: [SamePayment] = [], aside: Set<UUID> = []
+        for s in samePayments(in: incoming, plan: p, account: account) {
+            switch same[s.id] {
+            case .two: continue
+            case .same: joins.append(s)
+            case nil: done.held += 1
+            }
+            aside.insert(s.row.id)
+        }
+        for r in replacements(in: incoming, plan: p, account: account) {
+            switch answers[r.id] {
+            case .keepAll: continue
+            case .swap: swaps.append(r)
+            case nil: done.held += 1
+            }
+            aside.insert(r.row.id)
+        }
+        p.added.removeAll { aside.contains($0.id) }
         let cents = older(among: p.added, account: account).cents // worked out before merging
         apply(p)
+        for s in joins { if !join(s) { done.held += 1 } }
+        for r in swaps { if replace(r) { done.replaced += 1 } else { done.held += 1 } }
         if keepingTodaysBalance, let i = accounts.firstIndex(where: { $0.id == account }) { accounts[i].openingCents -= cents }
-        var done = Merged()
         done.added = p.added.count; done.settled = p.settled.count
         return done
     }

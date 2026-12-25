@@ -84,8 +84,8 @@ struct SecurityScreen: View {
         }
     }
     private func fact(_ icon: String, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: icon).foregroundStyle(Theme.leaf).frame(width: 20)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: icon).foregroundStyle(Theme.leaf).frame(width: 20).accessibilityHidden(true)
             Text(text).fixedSize(horizontal: false, vertical: true)
         }
     }

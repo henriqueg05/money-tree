@@ -51,6 +51,8 @@ public struct StatementCheck {
     public var earlierSameDay: [Transaction] = []
     /// Rows of the file's first day that the app has once, and may have to have twice.
     public var possibleSecond: [Statement.Row] = []
+    /// Two rows of the app that the file does not have, and one of the file that may stand for both.
+    public var replaced: [Replacement] = []
     public var unreadable: [Statement.Problem] = []
     public var breaks: [ChainBreak] = []
     /// Set when the difference was there before the first row, and it is safe to say by how much.
@@ -126,6 +128,7 @@ public extension VaultData {
         func worth(_ i: Int) -> Int { (transactions[i].note.isEmpty ? 0 : 2) + (transactions[i].categoryID == nil ? 0 : 1) }
         let ranked = inside.sorted { (-worth($0), $0) < (-worth($1), $1) }
         var free = Set(inside), matched = Array(repeating: false, count: booked.count)
+        var partner: [Int: Int] = [:] // place in `booked` to place in `transactions`
         func pair(by key: (Transaction) -> String) {
             var pool: [String: [Int]] = [:]
             for i in ranked where free.contains(i) { pool[key(transactions[i]), default: []].append(i) }
@@ -135,10 +138,25 @@ public extension VaultData {
                 pool[k]?.removeFirst()
                 free.remove(i)
                 matched[n] = true
+                partner[n] = i
             }
         }
         pair { $0.sameRowKey }
+        // Rows that another row has since replaced. That row is not extra.
+        let extraKeys = otherKeys, ownMatched = Set(partner.values)
+        var remembered: [String: [Int]] = [:], standIns: [Int: Date] = [:]
+        for i in mine { for k in extraKeys[transactions[i].id] ?? [] { remembered[k, default: []].append(i) } }
+        for (n, row) in booked.enumerated() where !matched[n] {
+            let k = row.transaction.sameRowKey
+            guard let i = remembered[k]?.first else { continue }
+            remembered[k]?.removeFirst()
+            matched[n] = true
+            standIns[i] = max(standIns[i] ?? .distantPast, day(row.transaction))
+        }
         pair { "\(day($0).timeIntervalSinceReferenceDate)|\($0.cents)" }
+        free.subtract(standIns.keys)
+        // Its amount belongs on the day of the rows it replaced, unless the file also lists it itself.
+        func balanceDay(_ i: Int) -> Date { (ownMatched.contains(i) ? nil : standIns[i]) ?? day(transactions[i]) }
 
         let absent = booked.indices.filter { !matched[$0] }.map { booked[$0] }
         let waiting = settlements(absent.map(\.transaction))
@@ -148,8 +166,8 @@ public extension VaultData {
         out.newestFirst = chain.newestFirst
         out.breaks = chain.breaks
         if let start = chain.start, let end = chain.end, let a = accounts.first(where: { $0.id == account }) {
-            var before = mine.filter { day(transactions[$0]) < from }.reduce(a.openingCents) { $0 + transactions[$1].cents }
-            out.appEndCents = mine.filter { day(transactions[$0]) <= to }.reduce(a.openingCents) { $0 + transactions[$1].cents }
+            var before = mine.filter { balanceDay($0) < from }.reduce(a.openingCents) { $0 + transactions[$1].cents }
+            out.appEndCents = mine.filter { balanceDay($0) <= to }.reduce(a.openingCents) { $0 + transactions[$1].cents }
             // A file may begin partway through its first day. If the app's other rows of that day are exactly
             // what lies between, they came before it.
             let early = free.filter { day(transactions[$0]) == from }.sorted()
@@ -180,6 +198,20 @@ public extension VaultData {
             }
         }
         out.extra = free.sorted().map { transactions[$0] }
+
+        // Rows the file has, however it has them, and those of the first day from before it begins.
+        var used = Set(partner.values).union(standIns.keys)
+        used.formUnion(out.earlierSameDay.compactMap { t in transactions.firstIndex { $0.id == t.id } })
+        if transactions.contains(where: { $0.accountID == account && $0.isPending }) {
+            let all = parsed.rows.map(\.transaction)
+            used.formUnion(accounted(for: all, plan: plan(all)).filter { transactions[$0].isPending })
+        }
+        // The one row may be missing here, or here already.
+        let ones = booked.indices.compactMap { n -> Transaction? in
+            if !matched[n] { return booked[n].transaction }
+            return partner[n].map { transactions[$0] }.flatMap { $0.isTransfer ? nil : $0 }
+        }
+        out.replaced = replacements(of: ones, used: used, from: from, to: lastFileDay)
         return out
     }
 

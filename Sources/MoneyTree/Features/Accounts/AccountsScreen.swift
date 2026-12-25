@@ -70,7 +70,7 @@ struct AccountForm: View {
         } save: {
             account.openingCents = bankNow.map { store.data.openingCents(for: account.id, balanceNow: $0) }
                 ?? abs(balance ?? 0) * (overdrawn ? -1 : 1)
-            store.change { $0.accounts.upsert(account) }
+            store.change(by: .account) { $0.accounts.upsert(account) }
         }
         .confirmDelete("Delete \(account.name) and all its transactions? This cannot be undone.", isPresented: $confirm) {
             store.change { d in d.accounts.remove(id: account.id); d.transactions.removeAll { $0.accountID == account.id } }

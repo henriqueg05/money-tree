@@ -10,7 +10,8 @@ import SwiftUI
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.prohibited)
     func write(_ v: some View, _ name: String, _ size: NSSize, dark: Bool = false) {
-        let host = NSHostingView(rootView: v)
+        // Nothing moves in a picture.
+        let host = NSHostingView(rootView: v.environment(\.forceReduceMotion, true))
         let w = NSWindow(contentRect: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
         w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         w.contentView = host
@@ -34,11 +35,28 @@ import SwiftUI
     }
     let features = only.map { [$0] } ?? Features.all
     store.openDemo()
-    for f in features where !f.isHidden { write(RootView(screen: f.name).environmentObject(store), f.title, NSSize(width: 1180, height: 780)) }
-    for s in ["Overview", "Transactions", "Accounts", "Categories", "Security"] where only == nil || only?.name == s {
-        write(RootView(screen: s).environmentObject(store), "\(s) dark", NSSize(width: 1180, height: 780), dark: true)
+    for f in features where !f.isHidden || f.settingsSection != nil {
+        write(RootView(screen: f.name).environmentObject(store), f.title, NSSize(width: 1180, height: 780))
+        write(RootView(screen: f.name).environmentObject(store), "\(f.title) dark", NSSize(width: 1180, height: 780), dark: true)
     }
     for f in features { f.snapshots(store, shot) }
+    if only == nil || only?.name == "Overview" {
+        write(onPaper(ActionBar(shrunk: true).padding(), store), "Action bar small", NSSize(width: 300, height: 90))
+        let sizes = HStack(spacing: 24) { ForEach([16, 28, 32, 64, 92, 412], id: \.self) { Mark(size: $0) } }.padding(24)
+        write(onPaper(sizes, store), "Mark sizes", NSSize(width: 900, height: 470))    }
+    if only == nil || only?.name == "Overview" {
+        // Overview as the accessibility settings show it. macOS may not enlarge text for dynamic type.
+        for dark in [false, true] {
+            func picture(_ title: String, _ v: some View) {
+                write(v.environmentObject(store), title + (dark ? " dark" : ""), NSSize(width: 1180, height: 780), dark: dark)
+            }
+            let overview = RootView(screen: "Overview")
+            picture("Overview reduce transparency", overview.environment(\.forceReduceTransparency, true))
+            picture("Overview increase contrast", overview.environment(\.forceIncreaseContrast, true))
+            picture("Overview reduce motion", overview.environment(\.forceReduceMotion, true))
+            picture("Overview larger text", overview.environment(\.dynamicTypeSize, .accessibility2))
+        }
+    }
     if only == nil {
         for dark in [false, true] {
             write(Gallery().foregroundStyle(Theme.ink).tint(Theme.leaf), dark ? "Gallery dark" : "Gallery", NSSize(width: 900, height: 1180), dark: dark)
@@ -68,7 +86,7 @@ import SwiftUI
 
 /// A sheet or a piece by itself, on the app's paper.
 @MainActor func onPaper(_ v: some View, _ store: Store) -> AnyView {
-    AnyView(v.showsMoney(store).environmentObject(store).foregroundStyle(Theme.ink).tint(Theme.leaf)
+    AnyView(v.showsMoney(store).environmentObject(store).environmentObject(Shell()).foregroundStyle(Theme.ink).tint(Theme.leaf)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).background(Theme.paper))
 }
 

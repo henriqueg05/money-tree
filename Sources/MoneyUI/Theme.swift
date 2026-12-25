@@ -42,10 +42,67 @@ public enum Theme {
     public static let pageInset: CGFloat = 26
     /// Between the parts of a screen.
     public static let sectionSpacing: CGFloat = 18
-    public static let cardSpacing: CGFloat = 14
+    public static let cardSpacing: CGFloat = 12
     public static let cardInset: CGFloat = 18
     /// Above and below a row of a list.
-    public static let rowInset: CGFloat = 5
-    public static let cardRadius: CGFloat = 12
-    public static let boxRadius: CGFloat = 8
+    public static let rowInset: CGFloat = 4
+    /// Left free at the end of what scrolls, so that the floating bar never covers the last rows.
+    public static let barRoom: CGFloat = 72
+    /// The edge of a floating piece that is solid.
+    public static let edge = soft.opacity(0.5)
+
+    // Corners step down together from the window's: an inner corner is the outer one minus the space between.
+    public static let windowRadius: CGFloat = 24
+    /// Between the window's edge and a panel that floats in it.
+    public static let panelInset: CGFloat = 8
+    public static let panelRadius = windowRadius - panelInset
+    public static let cardRadius = panelRadius - 4
+    public static let controlRadius = panelRadius - panelInset
+    public static let boxRadius = controlRadius
+
+    // MARK: Depth and light
+
+    /// Under floating pieces only.
+    static let shadow = Color.black.opacity(0.16)
+    static let shadowRadius: CGFloat = 8
+    /// The top edge of a card in the dark.
+    static let highlight = Color.white.opacity(0.09)
+    /// The strongest the light behind the window ever is. Text on it was checked against these.
+    static let leafLight = 0.06
+    static let goldLight = 0.04
+
+    // MARK: Motion
+
+    /// Seconds. Ask `MayMove` before using any of them.
+    public enum Motion {
+        public static let quick = 0.15
+        public static let settle = 0.3
+        public static let slow = 0.6
+    }
+}
+
+/// The only place that asks which system this is. With a shape, `content` gets glass in that shape,
+/// or a solid surface before there was glass. Without one, `content` holds neighbouring glass pieces.
+struct LiquidGlass<Content: View, S: Shape>: View {
+    let shape: S?
+    let spacing: CGFloat?
+    let content: Content
+
+    var body: some View {
+        if #available(macOS 26, iOS 26, *) {
+            if let shape {
+                content.glassEffect(.regular, in: shape)
+            } else {
+                GlassEffectContainer(spacing: spacing) { content }
+            }
+        } else if let shape {
+            // No glass here: a solid surface.
+            content.background {
+                shape.fill(Theme.side).shadow(color: Theme.shadow, radius: Theme.shadowRadius, y: 2)
+                shape.stroke(Theme.edge)
+            }
+        } else {
+            content
+        }
+    }
 }

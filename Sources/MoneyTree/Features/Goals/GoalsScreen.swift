@@ -8,8 +8,11 @@ struct GoalsScreen: View {
     var body: some View {
         Page(title: "Goals") { Button("Add a goal") { editing = Goal(name: "", targetCents: 0, savedCents: 0, due: Calendar.current.date(byAdding: .year, value: 1, to: .now)!) }.buttonStyle(.borderedProminent) } content: {
             if store.data.goals.isEmpty { Card { EmptyState(title: "No goals yet", text: "Give one a name, an amount and a date. The app works out the monthly figure.") } }
-            VStack(spacing: 6) {
-                GoalTree(goals: store.data.goals, labels: true).frame(height: 290)
+            VStack(spacing: 8) {
+                GoalTree(goals: store.data.goals, labels: true,
+                         figures: { "\(store.money($0.savedCents)) of \(store.money($0.targetCents))" },
+                         open: { editing = $0 })
+                    .frame(height: 290)
                 Text("Each branch is a goal. Leaves fill in as you save, and a finished goal bears a gold coin.").quiet()
                 if store.data.goals.count > GoalTree.limit { Text("The tree shows your first \(GoalTree.limit) goals.").quiet() }
             }.frame(maxWidth: .infinity)

@@ -109,6 +109,7 @@ struct RestoreSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         quiet("This replaces what the app shows now. The file you have now is kept beside it.")
+        quiet("The bank connection is not taken from a copy. On a new Mac, connect the bank again.")
     }
 
     private func quiet(_ text: String) -> some View {

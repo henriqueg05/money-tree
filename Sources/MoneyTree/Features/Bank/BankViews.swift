@@ -36,9 +36,20 @@ struct BankAccountsHost: View {
     }
 
     private var cards: AnyView? {
-        guard store.disconnected != nil || store.data.bank != nil else { return nil }
+        // Before an account is linked there is no bank card to say that the stored key was not given back.
+        let lost = store.data.bank == nil ? store.bankProblem.flatMap { $0.code == .keychain ? $0 : nil } : nil
+        guard store.disconnected != nil || store.data.bank != nil || lost != nil else { return nil }
         return AnyView(Group {
             if let ended = store.disconnected { DisconnectedCard(endedAtBank: ended) }
+            if let lost {
+                Card(title: "Montepio link") {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(lost.message).foregroundStyle(Theme.clay).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Connect again") { connecting = .intro }.disabled(store.bankBusy)
+                    }
+                }
+            }
             if store.data.bank != nil {
                 BankCard(connect: { connecting = $0 }, check: { bankCheck = $0 })
                 BankQuestionsCard()
@@ -70,7 +81,7 @@ struct BankCard: View {
                         note(problem.message + (problem.until.map { " Try after \(moment($0))." } ?? ""), Theme.clay)
                         Spacer()
                         if problem.code == .notConnected { Button("Renew") { connect(.approve) } }
-                        if problem.code == .notSetUp || problem.code == .badKey { Button("Set up again") { connect(.key) } }
+                        if [.notSetUp, .badKey, .keychain].contains(problem.code) { Button("Set up again") { connect(.key) } }
                     }
                 }
                 if let wait = store.bankStatus?.waitUntil {

@@ -1,4 +1,14 @@
+import BankShared
 import Foundation
+
+// A section can hold a secret, so none of these ever shows its contents when printed or dumped.
+extension Sections: HiddenWhenPrinted {}
+extension JSONValue: HiddenWhenPrinted {}
+/// Without a mirror of its own, so that the checks can still go through its fields; its sections stay hidden.
+extension VaultData: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { "hidden" }
+    public var debugDescription: String { "hidden" }
+}
 
 // Data a feature keeps under its own key, and whatever this version does not know.
 // Both are written back as they were, so that an older or parallel version loses nothing.
@@ -88,6 +98,9 @@ public struct Sections: Codable, Equatable, Sendable {
     }
 
     public mutating func remove(_ key: String) { values[key] = nil }
+
+    /// Makes this section the same as in `other`, or removes it when `other` has none.
+    public mutating func take(_ key: String, from other: Sections) { values[key] = other.values[key] }
 
     private static func tree<T: Encodable>(_ value: T) throws -> JSONValue {
         try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(value))

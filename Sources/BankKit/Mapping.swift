@@ -81,8 +81,16 @@ enum BankMapping {
         case row(BankRow)
         /// Scheduled, cancelled, rejected or other: not a payment.
         case dropped
-        /// Not in euros, or could not be read.
+        /// In another currency. Never counted as euros.
+        case foreign
+        /// Could not be read.
         case skipped
+    }
+
+    /// Whether an `{currency, amount}` object names a currency other than the euro.
+    static func isForeign(_ value: Any?) -> Bool {
+        guard let currency = (value as? Object)?["currency"] as? String, !currency.isEmpty else { return false }
+        return currency.uppercased() != "EUR"
     }
 
     static func row(_ value: Any) -> Outcome {
@@ -94,6 +102,7 @@ enum BankMapping {
         case "SCHD", "CNCL", "RJCT", "OTHR": return .dropped
         default: return .skipped
         }
+        if isForeign(t["transaction_amount"]) { return .foreign }
         guard let amount = money(t["transaction_amount"], signed: false),
               let direction = t["credit_debit_indicator"] as? String, direction == "CRDT" || direction == "DBIT",
               let date = day(t["booking_date"]) ?? day(t["value_date"]) ?? day(t["transaction_date"])
@@ -124,6 +133,14 @@ enum BankMapping {
             return nil
         }
         return (first(["CLBD", "ITBD"]), first(["CLAV", "ITAV", "XPCD"]))
+    }
+
+    /// A balance the app would have used is there only in another currency.
+    static func foreignBalance(_ list: [Any]) -> Bool {
+        let foreign = list.compactMap { $0 as? Object }.filter { isForeign($0["balance_amount"]) }
+        let euros = balances(list)
+        guard !foreign.isEmpty, euros.booked == nil else { return false }
+        return euros.available == nil || foreign.contains { ["CLBD", "ITBD"].contains($0["balance_type"] as? String ?? "") }
     }
 
     static func account(_ value: Any) -> StoredAccount? {

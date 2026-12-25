@@ -3,7 +3,7 @@ import Foundation
 import MoneyCore
 
 /// The bank helper's own checks, run inside the helper. Only `selfCheck` is called:
-/// every other method reads the owner's real Keychain item.
+/// `oldItem` and `removeOldItem` touch the owner's real Keychain item.
 func helperChecks(_ check: (String, Bool) -> Void) {
     final class Answer: @unchecked Sendable { var result: Result<[BankCheckLine], Error>? }
     let answer = Answer(), done = DispatchSemaphore(value: 0)
@@ -247,6 +247,17 @@ private func ruleChecks(_ check: (String, Bool) -> Void) {
           && d.bank?.consentEnds == later(90) && d.bank?.lastUpdate == now)
     check("a failed account stays undecided", d.unknownBankKeys(fetched.map(\.account.key)) == ["k3"])
     check("a linked account cannot be picked again", d.bankChoicesClash(["k3": .existing(mine.id)]))
+
+    var other = item("k1", nil, [])
+    check("nothing left out, no note", other.leftOutNote == nil)
+    other.foreign = 2; other.foreignBalance = true
+    check("the owner is told about another currency", other.leftOutNote?.contains("2 rows are in another currency") == true
+          && other.leftOutNote?.contains("balance only in another currency") == true
+          && other.leftOutNote?.contains("could not be read") == false)
+    var unchanged = d
+    unchanged.applyBank([other], consentEnds: nil, now: later(1))
+    check("a balance in another currency keeps the last euro one", unchanged.bank?.links.first?.bankCents == 5_000
+          && unchanged.transactions == d.transactions)
 
     let count = d.transactions.count
     d.applyBank([item("k1", 5_000, rows, failed: true), item("k2", 7, [])], consentEnds: nil, now: later(1))
